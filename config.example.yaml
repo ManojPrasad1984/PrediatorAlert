@@ -21,7 +21,7 @@ cameras:
     zone: [[0.0, 0.35], [1.0, 0.35], [1.0, 1.0], [0.0, 1.0]]
 
 detector:
-  backend: ultralytics
+  backend: ultralytics   # or "onnx": small memory, no PyTorch (python -m predatoralert.export_onnx)
   # yolo11n.pt is the stock COCO model (downloads automatically). It only knows
   # "bear" and "person": good for testing the pipeline, NOT for tigers or leopards.
   # After training (training/README.md) change this to "models/predatoralert-v0.pt".
@@ -74,3 +74,14 @@ dashboard:
   port: 8765                # open http://localhost:8765 (the next free port is used if busy)
   username: "admin"
   password: "${PREDATORALERT_DASHBOARD_PASSWORD}"
+
+# Optional: send alerts and a status ping to the central hub (Azure or your own server).
+# Detection, the siren and Telegram work the same with this off.
+cloud:
+  enabled: false
+  url: ""                   # e.g. https://predatoralert-hub.<id>.centralindia.azurecontainerapps.io
+  site_id: ""               # e.g. "moharli-1"
+  api_key: "${PREDATORALERT_CLOUD_KEY}"
+  send_snapshots: true      # one small JPEG per alert; video and clips never leave the site
+  snapshot_max_width: 640
+  heartbeat_minutes: 60     # less often = the hub sleeps more (free-tier hours)

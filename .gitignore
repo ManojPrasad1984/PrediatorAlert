@@ -9,3 +9,4 @@ data/
 *.mp4
 !tests/**/*.mp4
 .pytest_cache/
+hub-data/

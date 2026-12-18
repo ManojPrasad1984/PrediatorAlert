@@ -20,7 +20,7 @@ class CameraConfig:
 
 @dataclass
 class DetectorConfig:
-    backend: str = "ultralytics"  # "ultralytics" or "mock"
+    backend: str = "ultralytics"  # "ultralytics" (PyTorch), "onnx" (onnxruntime, small memory) or "mock"
     weights: str = "yolo11n.pt"
     device: str = "cpu"
     imgsz: int = 640
@@ -29,6 +29,7 @@ class DetectorConfig:
     class_map: dict[str, str] = field(default_factory=dict)
     # Open-vocabulary models (YOLO-World / YOLOE) only: the prompts to set.
     prompts: list[str] = field(default_factory=list)
+    threads: int = 0  # onnx only: CPU threads, 0 = all cores
 
 
 @dataclass
@@ -83,6 +84,23 @@ class DashboardConfig:
 
 
 @dataclass
+class CloudConfig:
+    """Optional upload of events and heartbeats to a central hub (python -m predatoralert.hub).
+
+    Detection, the siren and Telegram never depend on this: uploads wait in a
+    local queue and go out when the internet is back.
+    """
+
+    enabled: bool = False
+    url: str = ""  # hub address, e.g. https://predatoralert-hub.<id>.centralindia.azurecontainerapps.io
+    site_id: str = ""  # short id for this resort, e.g. "moharli-1"; must match a key on the hub
+    api_key: str = ""  # or env PREDATORALERT_CLOUD_KEY
+    send_snapshots: bool = True  # small JPEG with each event; clips always stay on site
+    snapshot_max_width: int = 640
+    heartbeat_minutes: int = 60  # status ping; less often = fewer cloud wake-ups (free-tier hours)
+
+
+@dataclass
 class AppConfig:
     site_name: str
     cameras: list[CameraConfig]
@@ -94,6 +112,7 @@ class AppConfig:
     storage: StorageConfig = field(default_factory=StorageConfig)
     health: HealthConfig = field(default_factory=HealthConfig)
     dashboard: DashboardConfig = field(default_factory=DashboardConfig)
+    cloud: CloudConfig = field(default_factory=CloudConfig)
 
 
 class ConfigError(ValueError):
@@ -117,6 +136,13 @@ def _expand_env(value: str) -> str:
     if expanded == value and value.startswith("${") and value.endswith("}"):
         return ""  # the variable is not set
     return expanded
+
+
+def _env_bool(value) -> bool:
+    """true/false, or a string like "${PREDATORALERT_CLOUD_ENABLED}" read from the environment."""
+    if isinstance(value, bool):
+        return value
+    return _expand_env(str(value)).strip().lower() in ("1", "true", "yes", "on")
 
 
 def parse_config(raw: dict[str, Any]) -> AppConfig:
@@ -148,6 +174,9 @@ def parse_config(raw: dict[str, Any]) -> AppConfig:
 
     telegram = _build(TelegramConfig, raw.get("telegram"))
     telegram.bot_token = _expand_env(telegram.bot_token) or os.environ.get("PREDATORALERT_TELEGRAM_TOKEN", "")
+    telegram.enabled = _env_bool(telegram.enabled)
+    if isinstance(telegram.chat_ids, str):  # "${PREDATORALERT_TELEGRAM_CHAT_IDS}" or "123,456"
+        telegram.chat_ids = [c.strip() for c in _expand_env(telegram.chat_ids).split(",") if c.strip()]
     telegram.chat_ids = [str(c) for c in telegram.chat_ids]
 
     confirm = _build(ConfirmConfig, raw.get("confirm"))
@@ -161,6 +190,17 @@ def parse_config(raw: dict[str, Any]) -> AppConfig:
             "dashboard.password is required when the dashboard is open to the network (host is not 127.0.0.1)."
         )
 
+    cloud = _build(CloudConfig, raw.get("cloud"))
+    cloud.enabled = _env_bool(cloud.enabled)
+    cloud.url = _expand_env(cloud.url).rstrip("/")
+    cloud.site_id = _expand_env(cloud.site_id)
+    cloud.api_key = _expand_env(cloud.api_key) or os.environ.get("PREDATORALERT_CLOUD_KEY", "")
+    if cloud.enabled:
+        if not cloud.url.startswith(("https://", "http://127.0.0.1", "http://localhost")):
+            raise ConfigError("cloud.url must start with https:// (plain http only for localhost tests).")
+        if not cloud.site_id or not cloud.api_key:
+            raise ConfigError("cloud.site_id and cloud.api_key (or env PREDATORALERT_CLOUD_KEY) are required.")
+
     cfg = AppConfig(
         site_name=str(raw.get("site_name", "Resort")),
         cameras=cameras,
@@ -172,6 +212,7 @@ def parse_config(raw: dict[str, Any]) -> AppConfig:
         storage=_build(StorageConfig, raw.get("storage")),
         health=_build(HealthConfig, raw.get("health")),
         dashboard=dashboard,
+        cloud=cloud,
     )
     if cfg.process_fps <= 0:
         raise ConfigError("process_fps must be above 0.")

@@ -121,6 +121,51 @@ The detector is pluggable (`detector.weights` + `detector.class_map`).
 * **Then** add labelled footage from the pilot resorts' own cameras, day and night, and
   retrain. That is what makes it reliable.
 
+### Small-memory detector (ONNX)
+
+`detector.backend: onnx` runs an exported model with onnxruntime instead of PyTorch:
+about 200 MB of memory instead of over 1 GB, and no Ultralytics needed on the box.
+
+```powershell
+python -m predatoralert.export_onnx yolo11n.pt --out models/yolo11n.onnx
+```
+
+```yaml
+detector:
+  backend: onnx
+  weights: "models/yolo11n.onnx"
+  threads: 0          # 0 = all CPU cores
+```
+
+## Azure (always-free services only)
+
+Everything runs on services Azure keeps free after the 12-month offers end. Detection
+and the siren stay on the resort box; Azure only shows and stores.
+
+| Part | Azure service | What it does |
+|---|---|---|
+| Demo | Container Apps, scale to zero | Sample photos through the ONNX detector; dashboard link for sales meetings |
+| Hub | Container Apps, scale to zero | One page for all resorts; receives alerts and heartbeats from each box |
+| Hub data | Cosmos DB free tier (or `sqlite`, lost on restart) | Events, small snapshots, site status |
+| Image | GitHub Container Registry (free) | Built by `.github/workflows/container.yml` on every push to `main` |
+
+Deploy from Azure Cloud Shell (Bash): `bash deploy/azure/deploy.sh`. Every choice is a
+setting at the top of the script (`DEPLOY_DEMO`, `DEPLOY_HUB`, `HUB_STORE`, CPU and
+memory, region, site ids). To connect a resort box to the hub, add to its `config.yaml`:
+
+```yaml
+cloud:
+  enabled: true
+  url: "https://predatoralert-hub.<id>.centralindia.azurecontainerapps.io"
+  site_id: "moharli-1"
+  api_key: "${PREDATORALERT_CLOUD_KEY}"   # the key deploy.sh printed for this site
+  send_snapshots: true                    # one small JPEG per alert; video never leaves the site
+  heartbeat_minutes: 60
+```
+
+Uploads wait in a local queue while the internet is down. The hub can be run anywhere
+else too: `PREDATORALERT_MODE=hub python -m predatoralert` (settings in `predatoralert/hub.py`).
+
 ## Tests
 
 ```powershell
@@ -148,13 +193,20 @@ dataset builder.
 predatoralert/
   app.py       main loop, health monitor, command line
   stream.py    camera readers with auto-reconnect and a rolling clip buffer
-  detector.py  model backends (Ultralytics; mock for tests)
+  detector.py  model backends (Ultralytics, ONNX; mock for tests)
   confirm.py   thresholds, zones, 3-of-5 confirmation, cooldown
   alarm.py     siren (speaker + optional USB relay)
   notify.py    Telegram sender and the offline outbox
   storage.py   SQLite events, snapshots, clips, retention
   dashboard.py local web dashboard (standard library only)
-  web/         the dashboard page
+  cloud.py     optional upload of alerts and heartbeats to the hub
+  hub.py       central hub for many resorts (sqlite or Cosmos DB)
+  export_onnx.py  export a YOLO .pt to ONNX
+  web/         the dashboard and hub pages
+deploy/
+  demo/        cloud demo config and sample photos (see media/ATTRIBUTION.txt)
+  azure/       deploy.sh for Azure Container Apps + Cosmos DB free tier
+Dockerfile     one image for the demo and the hub
 training/      build the dataset from public data and train the model
 tests/
 ```

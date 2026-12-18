@@ -1,0 +1,68 @@
+# Cloud demo (Docker image / Azure Container Apps). Plays the sample photos in
+# deploy/demo/media in a loop through the ONNX detector, so a resort owner can
+# see the dashboard and alerts on a phone. Never point this at a real resort camera.
+#
+# Settings that change per deployment come from environment variables:
+#   PREDATORALERT_DASHBOARD_PASSWORD   (required)
+#   PREDATORALERT_TELEGRAM_ENABLED     true/false   PREDATORALERT_TELEGRAM_TOKEN   PREDATORALERT_TELEGRAM_CHAT_IDS "111,222"
+#   PREDATORALERT_CLOUD_ENABLED        true/false   PREDATORALERT_CLOUD_URL  PREDATORALERT_CLOUD_SITE  PREDATORALERT_CLOUD_KEY
+#   PREDATORALERT_DEMO_SOURCE          another folder or video inside the image (default: the sample photos)
+
+site_name: "PredatorAlert demo"
+process_fps: 2            # small CPU share in the cloud: 2 frames a second is plenty for photos
+
+cameras:
+  - name: "Demo camera"
+    source: "${PREDATORALERT_DEMO_SOURCE}"
+
+detector:
+  backend: onnx
+  weights: "models/yolo11n.onnx"   # stock COCO model until the tiger/leopard model is trained
+  threads: 1
+  imgsz: 640
+  min_confidence: 0.25
+  class_map:
+    tiger: tiger
+    leopard: leopard
+    bear: sloth_bear
+    elephant: elephant     # the stock model knows elephants; handy for the demo photos
+    person: person
+
+confirm:
+  frames_window: 5
+  frames_needed: 3
+  cooldown_seconds: 120
+  thresholds: {tiger: 0.45, leopard: 0.45, sloth_bear: 0.45, elephant: 0.5, person: 0.6}
+  alert_species: [tiger, leopard, sloth_bear, elephant]
+
+alarm:
+  enabled: false           # no speaker in the cloud
+
+telegram:
+  enabled: "${PREDATORALERT_TELEGRAM_ENABLED}"
+  bot_token: "${PREDATORALERT_TELEGRAM_TOKEN}"
+  chat_ids: "${PREDATORALERT_TELEGRAM_CHAT_IDS}"
+
+storage:
+  data_dir: "data"          # wiped when the container restarts: fine for a demo
+  clip_seconds_before: 4
+  clip_seconds_after: 4
+  retention_days: 2
+
+health:
+  camera_offline_seconds: 600
+  heartbeat_hour: -1
+
+dashboard:
+  enabled: true
+  host: "0.0.0.0"
+  port: 8765
+  username: "admin"
+  password: "${PREDATORALERT_DASHBOARD_PASSWORD}"
+
+cloud:
+  enabled: "${PREDATORALERT_CLOUD_ENABLED}"
+  url: "${PREDATORALERT_CLOUD_URL}"
+  site_id: "${PREDATORALERT_CLOUD_SITE}"
+  api_key: "${PREDATORALERT_CLOUD_KEY}"
+  heartbeat_minutes: 60

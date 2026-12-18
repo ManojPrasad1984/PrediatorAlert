@@ -1,0 +1,57 @@
+# Builds the cloud image (demo + hub) and publishes it free on GitHub Container Registry:
+#   ghcr.io/<owner>/predatoralert:latest
+# Runs on every push to main that touches the app, or by hand (Actions tab -> Run workflow).
+name: container
+
+on:
+  push:
+    branches: [main]
+    paths: ["predatoralert/**", "deploy/demo/**", "Dockerfile", "requirements-cloud.txt", ".github/workflows/container.yml"]
+  workflow_dispatch:
+    inputs:
+      weights:
+        description: "YOLO .pt to export to ONNX (a URL or Ultralytics name; yolo11n.pt = stock COCO model)"
+        default: "yolo11n.pt"
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Export the detector to ONNX
+        env:
+          WEIGHTS: ${{ inputs.weights || 'yolo11n.pt' }}
+        run: |
+          pip install --quiet --extra-index-url https://download.pytorch.org/whl/cpu ultralytics onnx onnxslim
+          python -m predatoralert.export_onnx "$WEIGHTS" --out models/yolo11n.onnx
+          ls -la models
+
+      - name: Image name
+        id: name
+        run: echo "image=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/predatoralert" >> "$GITHUB_OUTPUT"
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          tags: |
+            ${{ steps.name.outputs.image }}:latest
+            ${{ steps.name.outputs.image }}:${{ github.sha }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.description=PredatorAlert demo and hub

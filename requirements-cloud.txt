@@ -1,0 +1,9 @@
+# Small install for cloud containers and low-memory edge boxes: ONNX detector, no PyTorch.
+# Not for training or for the `ultralytics` backend (use requirements.txt for those).
+opencv-python-headless>=4.8
+numpy>=1.26
+pyyaml>=6.0
+requests>=2.31
+onnxruntime>=1.17
+# Only the hub with PREDATORALERT_HUB_STORE=cosmos needs this.
+azure-cosmos>=4.7

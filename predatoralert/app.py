@@ -11,6 +11,7 @@ from pathlib import Path
 
 from predatoralert import __version__
 from predatoralert.alarm import Alarm
+from predatoralert.cloud import CloudSync
 from predatoralert.config import AppConfig, CameraConfig, load_config
 from predatoralert.dashboard import Dashboard
 from predatoralert.confirm import ConfirmedAlert, Confirmer
@@ -21,7 +22,7 @@ from predatoralert.stream import CameraReader
 
 log = logging.getLogger("predatoralert")
 
-SPECIES_LABEL = {"tiger": "TIGER", "leopard": "LEOPARD", "sloth_bear": "SLOTH BEAR", "person": "PERSON"}
+SPECIES_LABEL = {"tiger": "TIGER", "leopard": "LEOPARD", "sloth_bear": "SLOTH BEAR", "elephant": "ELEPHANT", "person": "PERSON"}
 
 
 def alert_text(site: str, alert: ConfirmedAlert) -> str:
@@ -83,6 +84,7 @@ class Engine:
         self.notifier = Notifier(self.storage, sender)
         self.confirmer = Confirmer(cfg.confirm)
         self.health = HealthMonitor(cfg, self.notifier)
+        self.cloud: CloudSync | None = CloudSync(cfg.cloud, self.storage) if cfg.cloud.enabled else None
         clip_span = cfg.storage.clip_seconds_before + cfg.storage.clip_seconds_after + 5
         self.cameras: dict[str, CameraConfig] = {c.name: c for c in cfg.cameras if c.enabled}
         self.readers = readers or {
@@ -110,6 +112,8 @@ class Engine:
         self.alerts.append(alert)
         self.alarm.trigger(f"{alert.species} on {alert.camera} ({alert.confidence:.0%})")
         self.notifier.queue("alert", alert_text(self.cfg.site_name, alert), snapshot)
+        if self.cloud:
+            self.cloud.queue_event(event_id, alert, snapshot)
         log.warning("Event %d saved: %s", event_id, snapshot)
 
         before = self.cfg.storage.clip_seconds_before
@@ -150,6 +154,8 @@ class Engine:
             if not r.is_alive():
                 r.start()
         self.notifier.start()
+        if self.cloud:
+            self.cloud.start()
         self.started_at = time.time()
         if self.dashboard:
             try:
@@ -168,6 +174,10 @@ class Engine:
                 self.step(now)
                 if now - last_health > 30:
                     self.health.check(self.readers, now)
+                    if self.cloud:
+                        self.cloud.maybe_heartbeat(
+                            self.cfg.site_name, {n: n not in self.health.offline for n in self.readers}, now
+                        )
                     last_health = now
                 if now - last_purge > 6 * 3600:
                     self.storage.purge_older_than(self.cfg.storage.retention_days)
@@ -193,6 +203,12 @@ class Engine:
             t.join(timeout=30)
         self.notifier.drain_once()
         self.notifier.stop()
+        if self.cloud:
+            self.cloud.stop()
+            try:
+                self.cloud.drain_once()
+            except Exception:
+                log.debug("Final cloud upload skipped", exc_info=True)
         self.alarm.silence()
         if self.frames_processed:
             log.info(

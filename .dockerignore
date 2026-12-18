@@ -1,0 +1,6 @@
+*
+!requirements-cloud.txt
+!predatoralert/
+!deploy/demo/
+!models/*.onnx
+**/__pycache__

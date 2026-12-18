@@ -1,0 +1,99 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PredatorAlert hub</title>
+<style>
+  :root { --bg:#0f1412; --panel:#171e1b; --panel2:#1e2723; --line:#2b3631; --text:#e8efe9; --muted:#93a39a;
+          --accent:#4cc38a; --danger:#ff4d4d; --ok:#4cc38a; --tiger:#ff8c1a; --leopard:#f2c230; --bear:#b07cff; --person:#4ea8ff; }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--text); font:15px/1.45 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif; }
+  header { display:flex; align-items:center; gap:12px; padding:12px 20px; border-bottom:1px solid var(--line); background:var(--panel); position:sticky; top:0; }
+  .logo { font-weight:700; font-size:18px; } .logo span { color:var(--accent); }
+  .grow { flex:1; } #clock { color:var(--muted); }
+  main { padding:16px 20px 40px; max-width:1400px; margin:0 auto; }
+  h2 { font-size:15px; text-transform:uppercase; letter-spacing:.08em; color:var(--muted); margin:24px 0 10px; }
+  select, button { font:inherit; color:var(--text); background:var(--panel2); border:1px solid var(--line); border-radius:8px; padding:7px 12px; }
+  .sites { display:grid; grid-template-columns:repeat(auto-fill,minmax(260px,1fr)); gap:12px; }
+  .site { background:var(--panel); border:1px solid var(--line); border-radius:12px; padding:12px 14px; cursor:pointer; }
+  .site.sel { border-color:var(--accent); }
+  .site .top { display:flex; align-items:center; gap:8px; }
+  .site .name { font-weight:600; } .site .id { color:var(--muted); font-size:12px; }
+  .site .sub { color:var(--muted); font-size:13px; margin-top:4px; }
+  .dot { width:10px; height:10px; border-radius:50%; background:var(--danger); flex:none; }
+  .dot.ok { background:var(--ok); box-shadow:0 0 8px var(--ok); }
+  .events { display:grid; grid-template-columns:repeat(auto-fill,minmax(250px,1fr)); gap:12px; }
+  .ev { background:var(--panel); border:1px solid var(--line); border-radius:12px; overflow:hidden; }
+  .ev .img { aspect-ratio:16/10; background:#000; display:flex; align-items:center; justify-content:center; color:var(--muted); font-size:13px; }
+  .ev img { width:100%; height:100%; object-fit:cover; display:block; }
+  .ev .meta { padding:8px 12px; font-size:14px; }
+  .ev .sp { font-weight:700; } .ev .when { color:var(--muted); font-size:13px; }
+  .tag { font-size:12px; padding:1px 8px; border-radius:999px; border:1px solid var(--line); margin-left:6px; }
+  .tag.false { color:#ff9a9a; border-color:var(--danger); } .tag.real { color:var(--ok); border-color:var(--ok); }
+  .sp.tiger { color:var(--tiger); } .sp.leopard { color:var(--leopard); } .sp.sloth_bear { color:var(--bear); } .sp.person { color:var(--person); }
+  .empty { color:var(--muted); padding:20px 0; }
+</style>
+</head>
+<body>
+<header><div class="logo">Predator<span>Alert</span> hub</div><div class="grow"></div><div id="clock"></div></header>
+<main>
+  <h2>Sites</h2>
+  <div class="sites" id="sites"><div class="empty">Loading…</div></div>
+  <h2 id="evTitle">Latest alerts, all sites</h2>
+  <div class="events" id="events"></div>
+</main>
+<script>
+"use strict";
+let selected = "";
+const $ = (id) => document.getElementById(id);
+const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; };
+const fmt = (ts) => ts ? new Date(ts * 1000).toLocaleString([], {day:"2-digit", month:"short", hour:"2-digit", minute:"2-digit"}) : "never";
+const ago = (ts, now) => { if (!ts) return "never"; const m = Math.round((now - ts) / 60); return m < 1 ? "just now" : m < 120 ? m + " min ago" : Math.round(m / 60) + " h ago"; };
+const LABEL = {tiger:"Tiger", leopard:"Leopard", sloth_bear:"Sloth bear", elephant:"Elephant", person:"Person"};
+
+async function getJSON(url) { const r = await fetch(url, {cache:"no-store"}); if (!r.ok) throw new Error(r.status); return r.json(); }
+
+async function loadSites() {
+  const data = await getJSON("/api/sites");
+  const box = $("sites"); box.replaceChildren();
+  if (!data.sites.length) { box.append(el("div", "empty", "No sites yet.")); return; }
+  for (const s of data.sites) {
+    const card = el("div", "site" + (s.site === selected ? " sel" : ""));
+    const top = el("div", "top");
+    top.append(el("span", "dot" + (s.online ? " ok" : "")), el("span", "name", s.site_name || s.site));
+    card.append(top, el("div", "id", s.site));
+    const cams = s.cameras ? Object.values(s.cameras) : [];
+    const camText = cams.length ? `${cams.filter(Boolean).length}/${cams.length} cameras online` : "no heartbeat yet";
+    card.append(el("div", "sub", `${s.online ? "Online" : "OFFLINE"} · last seen ${ago(s.last_seen, data.now)}`));
+    card.append(el("div", "sub", `${camText} · ${s.events_24h} alert(s) in 24 h`));
+    card.addEventListener("click", () => { selected = selected === s.site ? "" : s.site; refresh(); });
+    box.append(card);
+  }
+}
+
+async function loadEvents() {
+  const q = new URLSearchParams({limit: "60"}); if (selected) q.set("site", selected);
+  const data = await getJSON("/api/events?" + q);
+  $("evTitle").textContent = selected ? `Latest alerts, ${selected}` : "Latest alerts, all sites";
+  const box = $("events"); box.replaceChildren();
+  if (!data.events.length) { box.append(el("div", "empty", "No alerts yet.")); return; }
+  for (const e of data.events) {
+    const card = el("div", "ev"); const img = el("div", "img");
+    if (e.has_snapshot) { const i = el("img"); i.loading = "lazy"; i.alt = e.species; i.src = `/media/${encodeURIComponent(e.site)}/${Number(e.event_id)}.jpg`; img.append(i); }
+    else img.textContent = "no snapshot";
+    const meta = el("div", "meta"); const line = el("div");
+    line.append(el("span", "sp " + e.species, LABEL[e.species] || e.species), document.createTextNode(` ${Math.round(e.confidence * 100)}%`));
+    if (e.feedback) line.append(el("span", "tag " + e.feedback, e.feedback === "false" ? "False alarm" : "Confirmed"));
+    meta.append(line, el("div", "when", `${e.site} · ${e.camera} · ${fmt(e.ts)}`));
+    card.append(img, meta); box.append(card);
+  }
+}
+
+async function refresh() { try { await Promise.all([loadSites(), loadEvents()]); } catch (err) { console.log("refresh failed", err); } }
+setInterval(() => { $("clock").textContent = new Date().toLocaleTimeString(); }, 1000);
+setInterval(refresh, 20000);
+refresh();
+</script>
+</body>
+</html>

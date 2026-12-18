@@ -44,6 +44,14 @@ CREATE TABLE IF NOT EXISTS outbox (
     attempts INTEGER NOT NULL DEFAULT 0,
     sent REAL
 );
+CREATE TABLE IF NOT EXISTS cloud_outbox (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    created REAL NOT NULL,
+    payload TEXT NOT NULL,   -- JSON for the hub
+    photo TEXT,              -- snapshot path or NULL
+    attempts INTEGER NOT NULL DEFAULT 0,
+    sent REAL
+);
 """
 
 
@@ -94,6 +102,7 @@ class Storage:
         self.db = sqlite3.connect(str(self.root / "predatoralert.db"), check_same_thread=False)
         self.db.executescript(SCHEMA)
         self.db.commit()
+        self.feedback_listeners: list = []  # called as fn(event_id, feedback) after a change
 
     # ---- events ---------------------------------------------------------
     def _day_dir(self, ts: float) -> Path:
@@ -134,6 +143,8 @@ class Storage:
         with self._lock:
             self.db.execute("UPDATE events SET feedback=? WHERE id=?", (feedback, event_id))
             self.db.commit()
+        for fn in self.feedback_listeners:
+            fn(event_id, feedback)
 
     def recent_events(self, limit: int = 50) -> list[dict]:
         with self._lock:
@@ -227,6 +238,7 @@ class Storage:
         with self._lock:
             self.db.execute("DELETE FROM events WHERE ts < ?", (cutoff,))
             self.db.execute("DELETE FROM outbox WHERE sent IS NOT NULL AND sent < ?", (cutoff,))
+            self.db.execute("DELETE FROM cloud_outbox WHERE sent IS NOT NULL AND sent < ?", (cutoff,))
             self.db.commit()
         return removed
 
@@ -256,6 +268,32 @@ class Storage:
     def mark_failed(self, msg_id: int) -> None:
         with self._lock:
             self.db.execute("UPDATE outbox SET attempts = attempts + 1 WHERE id=?", (msg_id,))
+            self.db.commit()
+
+    # ---- cloud outbox ---------------------------------------------------
+    def queue_cloud(self, payload: dict, photo: Path | None = None) -> int:
+        with self._lock:
+            cur = self.db.execute(
+                "INSERT INTO cloud_outbox (created, payload, photo) VALUES (?,?,?)",
+                (time.time(), json.dumps(payload), str(photo) if photo else None),
+            )
+            self.db.commit()
+            return int(cur.lastrowid)
+
+    def pending_cloud(self, limit: int = 20) -> list[dict]:
+        with self._lock:
+            rows = self.db.execute(
+                "SELECT id, payload, photo, attempts FROM cloud_outbox WHERE sent IS NULL ORDER BY id LIMIT ?",
+                (limit,),
+            ).fetchall()
+        return [{"id": r[0], "payload": json.loads(r[1]), "photo": r[2], "attempts": r[3]} for r in rows]
+
+    def mark_cloud(self, item_id: int, sent: bool) -> None:
+        with self._lock:
+            if sent:
+                self.db.execute("UPDATE cloud_outbox SET sent=? WHERE id=?", (time.time(), item_id))
+            else:
+                self.db.execute("UPDATE cloud_outbox SET attempts = attempts + 1 WHERE id=?", (item_id,))
             self.db.commit()
 
     def close(self) -> None:

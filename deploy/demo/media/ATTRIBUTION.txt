@@ -1,0 +1,15 @@
+Sample images (downscaled) and their sources / licences:
+test_oi_0147501b375efff1.jpg: Open Images V7 photo by にほ, https://creativecommons.org/licenses/by/2.0/, https://www.flickr.com/photos/nihongi/6101890071
+test_nk_M26_M26-B-2020-07-22_M26-B-2020-07-22__151_.JPG.jpg: Nkhotakota Camera Traps (Appel et al. 2025, Ecological Applications 35(6):e70096), via LILA BC (CDLA-Permissive-1.0)
+test_oi_0128e812329ef3c4.jpg: Open Images V7 photo by Derek Keats, https://creativecommons.org/licenses/by/2.0/, https://www.flickr.com/photos/dkeats/3786234278
+test_nk_H21_H21-B-2020-08-26_H21-B-2020-08-26__15599_.JPG.jpg: Nkhotakota Camera Traps (Appel et al. 2025, Ecological Applications 35(6):e70096), via LILA BC (CDLA-Permissive-1.0)
+test_oi_002b346c9ff726c6.jpg: Open Images V7 photo by Brendan Adkins, https://creativecommons.org/licenses/by/2.0/, https://www.flickr.com/photos/brendanadkins/415927249
+test_oi_002b0da56b227636.jpg: Open Images V7 photo by mark  byzewski, https://creativecommons.org/licenses/by/2.0/, https://www.flickr.com/photos/markbyzewski/15261801200
+test_oi_007e16be6a1fba04.jpg: Open Images V7 photo by Elliot James, https://creativecommons.org/licenses/by/2.0/, https://www.flickr.com/photos/elliotjames/15245609518
+test_oi_00d241f090ef3d60.jpg: Open Images V7 photo by hanjeanwat, https://creativecommons.org/licenses/by/2.0/, https://www.flickr.com/photos/56017631@N05/5369399320
+test_swg_c7fd0e9c-8c29-11eb-8e5f-000d3a74c7de.jpg: SWG (2021): Northern and Central Annamites Camera Traps 2.0, IUCN SSC Asian Wild Cattle SG Saola Working Group, via LILA BC (CDLA-Permissive-1.0)
+test_oi_00047bab5f8f23b7.jpg: Open Images V7 photo by CARLA LANE, https://creativecommons.org/licenses/by/2.0/, https://www.flickr.com/photos/carla777/691071543
+test_oi_0066257d488729f2.jpg: Open Images V7 photo by docentjoyce, https://creativecommons.org/licenses/by/2.0/, https://www.flickr.com/photos/docentjoyce/4328516013
+test_nk_H21_H21-C-2020-08-26_H21-C-2020-08-26__755_.JPG.jpg: Nkhotakota Camera Traps (Appel et al. 2025, Ecological Applications 35(6):e70096), via LILA BC (CDLA-Permissive-1.0)
+test_nk_M26_M26-A-2020-07-22_M26-A-2020-07-22__1430_.JPG.jpg: Nkhotakota Camera Traps (Appel et al. 2025, Ecological Applications 35(6):e70096), via LILA BC (CDLA-Permissive-1.0)
+test_nk_M26_M26-A-2020-07-22_M26-A-2020-07-22__47_.JPG.jpg: Nkhotakota Camera Traps (Appel et al. 2025, Ecological Applications 35(6):e70096), via LILA BC (CDLA-Permissive-1.0)

@@ -71,6 +71,7 @@ class Engine:
         detector: Detector,
         readers: dict[str, CameraReader] | None = None,
         loop_video: bool = False,
+        image_seconds: float = 4.0,
     ):
         self.cfg = cfg
         self.detector = detector
@@ -85,7 +86,9 @@ class Engine:
         clip_span = cfg.storage.clip_seconds_before + cfg.storage.clip_seconds_after + 5
         self.cameras: dict[str, CameraConfig] = {c.name: c for c in cfg.cameras if c.enabled}
         self.readers = readers or {
-            c.name: CameraReader(c.name, c.source, clip_seconds=clip_span, loop_files=loop_video)
+            c.name: CameraReader(
+                c.name, c.source, clip_seconds=clip_span, loop_files=loop_video, image_seconds=image_seconds
+            )
             for c in self.cameras.values()
         }
         self._last_index: dict[str, int] = {}
@@ -248,7 +251,10 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--events", type=int, metavar="N", help="list the last N events and exit")
     p.add_argument("--test-alert", action="store_true", help="sound the siren and send a test message")
     p.add_argument("--max-seconds", type=float, help="stop after this many seconds (testing)")
-    p.add_argument("--loop-video", action="store_true", help="replay video-file cameras forever (demos)")
+    p.add_argument("--loop-video", action="store_true", help="replay video files / image folders forever (demos)")
+    p.add_argument("--image-seconds", type=float, default=4.0, help="how long each image is shown (image folders)")
+    p.add_argument("--check", nargs="+", metavar="PATH", help="run the model on photos/videos/folders and write a report")
+    p.add_argument("--no-open", action="store_true", help="with --check: do not open the report in a browser")
     p.add_argument(
         "--dashboard-only", action="store_true", help="open the dashboard to review past alerts, without cameras"
     )
@@ -269,6 +275,11 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_dashboard_only(cfg)
 
     log.info("Loading detector %s (%s)", cfg.detector.weights, cfg.detector.backend)
-    engine = Engine(cfg, build_detector(cfg.detector), loop_video=args.loop_video)
+    detector = build_detector(cfg.detector)
+    if args.check:
+        from predatoralert.check import run_check
+
+        return 0 if run_check(cfg, detector, args.check, open_browser=not args.no_open) else 1
+    engine = Engine(cfg, detector, loop_video=args.loop_video, image_seconds=args.image_seconds)
     engine.run(max_seconds=args.max_seconds)
     return 0

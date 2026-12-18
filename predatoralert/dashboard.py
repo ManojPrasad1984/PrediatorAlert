@@ -101,6 +101,7 @@ class Dashboard:
                 entry["finished"] = bool(r.finished)
                 entry["last_frame_age"] = round(now - r.last_frame_time, 1) if r.last_frame_time else None
                 entry["offline"] = name in self.engine.health.offline
+                entry["showing"] = getattr(r, "current_file", None)
             cams.append(entry)
         e = self.engine
         return {

@@ -231,7 +231,7 @@ function renderStatus(st) {
     const ok = c.connected && c.last_frame_age != null && c.last_frame_age < 30;
     if (ok) online++;
     card.querySelector(".dot").className = "dot " + (st.mode !== "live" ? "" : ok ? "ok" : "bad");
-    card.querySelector(".age").textContent = st.mode === "live" ? (c.finished ? "video ended" : fmtAge(c.last_frame_age)) : "";
+    card.querySelector(".age").textContent = st.mode !== "live" ? "" : c.finished ? "video ended" : c.showing ? c.showing : fmtAge(c.last_frame_age);
   }
   $("s-cams").textContent = st.mode === "live" ? `${online}/${st.cameras.length}` : "-";
   $("s-perf").textContent = st.performance.ms_per_frame ? `${st.performance.ms_per_frame} ms per frame` : "";

@@ -14,6 +14,7 @@ import os
 import threading
 import time
 from dataclasses import dataclass
+from pathlib import Path
 
 import cv2
 import numpy as np
@@ -37,8 +38,21 @@ def open_capture(source: str) -> cv2.VideoCapture:
     return cv2.VideoCapture(source, cv2.CAP_FFMPEG)
 
 
+IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".bmp", ".webp"}
+
+
 def is_file_source(source: str) -> bool:
     return not source.isdigit() and "://" not in source
+
+
+def image_files(source: str) -> list[Path] | None:
+    """If the source is an image or a folder of images, return them in order; else None."""
+    p = Path(source)
+    if p.is_dir():
+        return sorted(f for f in p.iterdir() if f.suffix.lower() in IMAGE_EXTS)
+    if p.is_file() and p.suffix.lower() in IMAGE_EXTS:
+        return [p]
+    return None
 
 
 class ClipBuffer:
@@ -71,7 +85,14 @@ class ClipBuffer:
 class CameraReader(threading.Thread):
     """Reads a camera in the background. Call latest() to get the newest frame."""
 
-    def __init__(self, name: str, source: str, clip_seconds: float = 20.0, loop_files: bool = False):
+    def __init__(
+        self,
+        name: str,
+        source: str,
+        clip_seconds: float = 20.0,
+        loop_files: bool = False,
+        image_seconds: float = 4.0,
+    ):
         super().__init__(name=f"cam-{name}", daemon=True)
         self.cam_name = name
         self.source = source
@@ -84,6 +105,8 @@ class CameraReader(threading.Thread):
         self.connected = False
         self.finished = False  # a video file reached its end
         self._index = 0
+        self.image_seconds = image_seconds
+        self.current_file: str | None = None  # image being shown, for image-folder sources
 
     def latest(self) -> Frame | None:
         with self._lock:
@@ -92,7 +115,45 @@ class CameraReader(threading.Thread):
     def stop(self) -> None:
         self._stop.set()
 
+    def _publish(self, image: np.ndarray) -> None:
+        now = time.time()
+        self._index += 1
+        with self._lock:
+            self._latest = Frame(image=image, timestamp=now, index=self._index)
+        self.last_frame_time = now
+        self.clip_buffer.maybe_add(image, now)
+
+    def _run_images(self, files: list[Path]) -> None:
+        """Show each image for image_seconds as if a camera were pointing at it."""
+        if not files:
+            log.error("Camera %s: no images found in %s", self.cam_name, self.source)
+            self.finished = True
+            return
+        self.connected = True
+        fps = 5.0
+        while not self._stop.is_set():
+            for f in files:
+                image = cv2.imread(str(f))
+                if image is None:
+                    log.warning("Camera %s: cannot read %s", self.cam_name, f)
+                    continue
+                self.current_file = f.name
+                log.info("Camera %s: showing %s", self.cam_name, f.name)
+                end = time.time() + self.image_seconds
+                while time.time() < end and not self._stop.is_set():
+                    self._publish(image)
+                    time.sleep(1.0 / fps)
+                if self._stop.is_set():
+                    break
+            if not self.loop_files:
+                break
+        self.connected = False
+        self.finished = True
+
     def run(self) -> None:
+        files = image_files(self.source)
+        if files is not None:
+            return self._run_images(files)
         backoff = 1.0
         file_mode = is_file_source(self.source)
         while not self._stop.is_set():
@@ -122,12 +183,7 @@ class CameraReader(threading.Thread):
                     time.sleep(0.05)
                     continue
                 failures = 0
-                now = time.time()
-                self._index += 1
-                with self._lock:
-                    self._latest = Frame(image=image, timestamp=now, index=self._index)
-                self.last_frame_time = now
-                self.clip_buffer.maybe_add(image, now)
+                self._publish(image)
                 if file_mode:  # play files at their real speed so timing behaves like a camera
                     delay = 1.0 / file_fps - (time.monotonic() - t0)
                     if delay > 0:

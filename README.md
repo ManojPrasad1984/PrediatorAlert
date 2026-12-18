@@ -55,8 +55,26 @@ While PredatorAlert runs, open **http://localhost:8765** in a browser. It shows:
 To look through past alerts without running the cameras:
 `python -m predatoralert --dashboard-only`
 
-To demo with a video file instead of a camera, set the camera `source` to the file
-and run `python -m predatoralert --loop-video` so it keeps replaying.
+To demo with a video file or a **folder of photos** instead of a camera, set the camera
+`source` to the file or folder and run `python -m predatoralert --loop-video` so it keeps
+replaying. Each photo is shown for 4 seconds (`--image-seconds 6` to change). For slide
+shows, lower `confirm.cooldown_seconds` (e.g. 10) so each photo can raise its own alert.
+
+## Testing the model on photos and videos
+
+```powershell
+python -m predatoralert --check C:\path\to\photos C:\path\to\video.mp4
+```
+
+This runs the model on every photo and video (folders are searched), applies the same
+alarm rules, and opens a report page in the browser showing what was found in each,
+with boxes drawn: green = passes the alarm threshold, grey = seen but too weak. Videos
+show the time the siren would have sounded. Nothing is alarmed or sent. Reports are
+kept in `data/checks/`.
+
+Free test footage you may use (also commercially): Pexels and Pixabay videos and photos
+(search tiger, leopard, sloth bear), Wikimedia Commons, and LILA BC camera-trap images.
+Do not use YouTube downloads: its terms forbid downloading and the footage is copyrighted.
 
 To open the dashboard from phones on the resort Wi-Fi, set `dashboard.host: "0.0.0.0"`,
 set a password (`setx PREDATORALERT_DASHBOARD_PASSWORD "..."`), allow Python through the

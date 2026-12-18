@@ -132,3 +132,22 @@ def test_password_protects_everything(tmp_path):
     finally:
         dash.stop()
         storage.close()
+
+
+def test_busy_port_moves_to_next(tmp_path):
+    import socket
+
+    blocker = socket.socket()
+    blocker.bind(("127.0.0.1", 0))
+    blocker.listen()
+    busy = blocker.getsockname()[1]
+    c = cfg(tmp_path, port=busy)
+    storage = Storage(tmp_path)
+    dash = Dashboard(c, storage)
+    try:
+        dash.start()
+        assert dash.server.server_address[1] != busy
+    finally:
+        dash.stop()
+        storage.close()
+        blocker.close()

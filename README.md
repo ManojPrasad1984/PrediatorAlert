@@ -42,7 +42,7 @@ Photos and clips are under `data/events/<date>/`; the log is `data/predatoralert
 
 ## Dashboard
 
-While PredatorAlert runs, open **http://localhost:8080** in a browser. It shows:
+While PredatorAlert runs, open **http://localhost:8765** in a browser. It shows:
 
 * a red banner with a **Silence alarm** button while the siren is sounding,
 * today's tiger, leopard and sloth bear counts, cameras online, and alerts still to check,
@@ -60,7 +60,7 @@ and run `python -m predatoralert --loop-video` so it keeps replaying.
 
 To open the dashboard from phones on the resort Wi-Fi, set `dashboard.host: "0.0.0.0"`,
 set a password (`setx PREDATORALERT_DASHBOARD_PASSWORD "..."`), allow Python through the
-Windows firewall, and open `http://<this-PC's-IP>:8080` on the phone.
+Windows firewall, and open `http://<this-PC's-IP>:8765` on the phone.
 
 ### Finding a camera's RTSP address
 

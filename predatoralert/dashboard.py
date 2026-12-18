@@ -15,6 +15,7 @@ import hmac
 import json
 import logging
 import mimetypes
+import sys
 import threading
 import time
 from datetime import datetime, timedelta
@@ -67,6 +68,13 @@ def live_jpeg(image: np.ndarray, zone: list[tuple[float, float]] | None) -> byte
     return buf.tobytes() if ok else b""
 
 
+class _Server(ThreadingHTTPServer):
+    daemon_threads = True
+    # On Windows SO_REUSEADDR lets two programs share one port silently, so the browser
+    # can end up talking to the other program. Refuse a busy port there instead.
+    allow_reuse_address = sys.platform != "win32"
+
+
 class Dashboard:
     """Holds what the request handler needs. `engine` is None in --dashboard-only mode."""
 
@@ -75,7 +83,7 @@ class Dashboard:
         self.storage = storage
         self.engine = engine
         self.started = time.time()
-        self.server: ThreadingHTTPServer | None = None
+        self.server: _Server | None = None
         self._thread: threading.Thread | None = None
 
     # ---- data for the API ---------------------------------------------------
@@ -146,8 +154,16 @@ class Dashboard:
     # ---- server -------------------------------------------------------------
     def start(self) -> str:
         handler = type("Handler", (_Handler,), {"dash": self})
-        self.server = ThreadingHTTPServer((self.cfg.dashboard.host, self.cfg.dashboard.port), handler)
-        self.server.daemon_threads = True
+        port = self.cfg.dashboard.port
+        tries = 1 if port == 0 else 10
+        for attempt in range(tries):  # another program may already use the port: try the next ones
+            try:
+                self.server = _Server((self.cfg.dashboard.host, port + attempt), handler)
+                break
+            except OSError:
+                if attempt == tries - 1:
+                    raise
+                log.warning("Port %s is busy, trying %s", port + attempt, port + attempt + 1)
         self._thread = threading.Thread(target=self.server.serve_forever, name="dashboard", daemon=True)
         self._thread.start()
         host = self.cfg.dashboard.host

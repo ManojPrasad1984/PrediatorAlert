@@ -71,6 +71,6 @@ health:
 dashboard:
   enabled: true
   host: "127.0.0.1"         # this PC only. "0.0.0.0" = phones on the resort Wi-Fi can open it (needs a password)
-  port: 8080                # open http://localhost:8080
+  port: 8765                # open http://localhost:8765 (the next free port is used if busy)
   username: "admin"
   password: "${PREDATORALERT_DASHBOARD_PASSWORD}"

@@ -77,7 +77,7 @@ class HealthConfig:
 class DashboardConfig:
     enabled: bool = True
     host: str = "127.0.0.1"  # "0.0.0.0" lets phones on the resort Wi-Fi open it
-    port: int = 8080
+    port: int = 8765
     username: str = "admin"
     password: str = ""  # required when host is not 127.0.0.1; or env PREDATORALERT_DASHBOARD_PASSWORD
 

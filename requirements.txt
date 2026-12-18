@@ -1,0 +1,10 @@
+# Core
+opencv-python>=4.8
+numpy>=1.26
+pyyaml>=6.0
+requests>=2.31
+# Detection backend (Ultralytics YOLO). AGPL-3.0: fine for development and pilots;
+# see README "Licence note" before selling the product.
+ultralytics>=8.3
+# Tests
+pytest>=8.0

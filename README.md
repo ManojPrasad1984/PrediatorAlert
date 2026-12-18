@@ -1,1 +1,117 @@
-# PrediatorAlert
+# PredatorAlert (pilot)
+
+Turns a resort's CCTV into an early warning for **tigers, leopards and sloth bears**.
+When an animal is confirmed on a camera it:
+
+1. sounds a siren on the PC speaker (and an outdoor siren through an optional USB relay),
+2. sends a Telegram message with a photo to the night staff,
+3. saves a snapshot, a 20-second clip and a log entry.
+
+Everything that keeps people safe runs on the local PC. If the internet is down, the
+siren and recording still work and phone alerts are sent when the link returns.
+
+## How it decides to alarm
+
+| Step | Rule | Why |
+| --- | --- | --- |
+| Detect | The model looks at ~3 frames per second per camera | Animals walk; 3 fps is enough and keeps a laptop cool |
+| Threshold | Each species has its own minimum confidence (`confirm.thresholds`) | Tune per site |
+| Zone | Optional polygon per camera; only animals whose feet are inside count | Ignore the forest edge, watch the path |
+| Confirm | Species seen in 3 of the last 5 analysed frames | One wrong frame never sounds the siren |
+| Cooldown | One alert per camera and species every 2 minutes | One leopard = one alert, not twenty |
+
+## Setup on Windows
+
+1. Install **Python 3.11 or 3.12** from python.org (tick "Add Python to PATH").
+2. Open PowerShell in this folder and run:
+
+   ```powershell
+   python -m venv .venv
+   .venv\Scripts\activate
+   pip install -r requirements.txt
+   copy config.example.yaml config.yaml
+   ```
+
+   Or just double-click `setup.bat`.
+3. Edit `config.yaml`: site name, cameras, and the model path (see "The model" below).
+4. Check the siren and Telegram: `python -m predatoralert --test-alert`
+5. Run: `python -m predatoralert` (or double-click `run.bat`). Stop with Ctrl+C.
+6. See recent events: `python -m predatoralert --events 20`
+
+Photos and clips are under `data/events/<date>/`; the log is `data/predatoralert.db`.
+
+### Finding a camera's RTSP address
+
+Use the **sub-stream** (smaller, faster). Typical addresses:
+
+| Brand | RTSP URL |
+| --- | --- |
+| CP Plus / Dahua | `rtsp://admin:PASSWORD@192.168.1.64:554/cam/realmonitor?channel=1&subtype=1` |
+| Hikvision | `rtsp://admin:PASSWORD@192.168.1.64:554/Streaming/Channels/102` |
+| Through an NVR/DVR | same pattern with the NVR's IP and `channel=N` |
+
+Test the address in VLC (Media > Open Network Stream) before putting it in the config.
+Keep passwords out of the file with `${CAM_PASS}` and set it in Windows:
+`setx CAM_PASS "yourpassword"`.
+
+### Telegram alerts
+
+1. In Telegram, message **@BotFather**, send `/newbot`, and copy the token.
+2. Each guard opens the bot and presses Start (or add the bot to a staff group).
+3. Get the chat id: open `https://api.telegram.org/bot<TOKEN>/getUpdates` in a browser after
+   sending the bot a message; copy `chat.id`.
+4. `setx PREDATORALERT_TELEGRAM_TOKEN "<TOKEN>"`, put the chat ids in `config.yaml`,
+   set `telegram.enabled: true`, then run `--test-alert`.
+
+### Outdoor siren (optional)
+
+A USB relay board (e.g. LCUS-1, about ₹500) can switch a 12 V siren and strobe. Set
+`alarm.relay_serial_port` to its COM port (see Device Manager) and `pip install pyserial`.
+
+## The model
+
+The detector is pluggable (`detector.weights` + `detector.class_map`).
+
+* **For a quick pipeline test** use the stock COCO model `yolo11n.pt` (downloads
+  automatically). It knows `bear` and `person` but **not tigers or leopards**.
+* **For pilots** train the PredatorAlert model on public camera-trap and photo data:
+  see [training/README.md](training/README.md). It learns tiger, leopard, bear and
+  person, plus look-alikes (dog, cat, cattle, deer, monkey, wild boar) so dogs are not
+  called leopards.
+* **Then** add labelled footage from the pilot resorts' own cameras, day and night, and
+  retrain. That is what makes it reliable.
+
+## Tests
+
+```powershell
+pip install pytest
+python -m pytest
+```
+
+The tests cover the confirmation and zone logic, cooldowns, config validation, the
+offline outbox, Telegram sending, camera-offline alerts, and an end-to-end run on a
+generated video with a scripted detector.
+
+## Licence note (read before selling)
+
+This pilot uses **Ultralytics YOLO**, which is **AGPL-3.0**. That is fine for
+development and free pilots. Before selling the product as closed software, either buy
+an Ultralytics commercial licence or move to a permissively licensed detector
+(MegaDetector, RT-DETR, YOLOX). The detector is isolated in `predatoralert/detector.py`
+so it can be swapped. Training data credits are written to `ATTRIBUTION.csv` by the
+dataset builder.
+
+## Project layout
+
+```
+predatoralert/
+  app.py       main loop, health monitor, command line
+  stream.py    camera readers with auto-reconnect and a rolling clip buffer
+  detector.py  model backends (Ultralytics; mock for tests)
+  confirm.py   thresholds, zones, 3-of-5 confirmation, cooldown
+  alarm.py     siren (speaker + optional USB relay)
+  notify.py    Telegram sender and the offline outbox
+  storage.py   SQLite events, snapshots, clips, retention
+training/      build the dataset from public data and train the model
+tests/
+```

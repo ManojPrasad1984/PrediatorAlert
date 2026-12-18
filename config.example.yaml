@@ -1,0 +1,69 @@
+# PredatorAlert configuration. Copy to config.yaml and edit.
+# Strings can use ${ENV_VAR} so camera passwords stay out of this file.
+
+site_name: "Demo Resort, Moharli"
+
+# How many frames per second to analyse per camera. 2-3 is enough for animals
+# walking past and keeps a laptop or mini PC cool.
+process_fps: 3
+
+cameras:
+  - name: "Gate"
+    # RTSP examples (check your recorder's manual):
+    #   CP Plus / Dahua : rtsp://admin:${CAM_PASS}@192.168.1.64:554/cam/realmonitor?channel=1&subtype=1
+    #   Hikvision       : rtsp://admin:${CAM_PASS}@192.168.1.64:554/Streaming/Channels/102
+    # Use the sub-stream (subtype=1 / 102): smaller frames, faster, plenty for detection.
+    # A video file path or a webcam number ("0") also works, for testing.
+    source: "0"   # "0" = this laptop's webcam, for a first test
+    # Optional alert zone: polygon in fractions of the image (0..1), x then y.
+    # An animal only counts if its feet (bottom-centre of its box) are inside.
+    # Leave out to use the whole image.
+    zone: [[0.0, 0.35], [1.0, 0.35], [1.0, 1.0], [0.0, 1.0]]
+
+detector:
+  backend: ultralytics
+  # yolo11n.pt is the stock COCO model (downloads automatically). It only knows
+  # "bear" and "person": good for testing the pipeline, NOT for tigers or leopards.
+  # After training (training/README.md) change this to "models/predatoralert-v0.pt".
+  weights: "yolo11n.pt"
+  device: cpu        # "0" for an NVIDIA GPU
+  imgsz: 640
+  min_confidence: 0.25
+  # model class name -> our species name. Classes not listed are ignored.
+  class_map:
+    tiger: tiger
+    leopard: leopard
+    bear: sloth_bear
+    person: person
+
+confirm:
+  frames_window: 5      # look at the last 5 analysed frames...
+  frames_needed: 3      # ...and alarm only if the animal is in at least 3 of them
+  cooldown_seconds: 120 # then stay quiet for this camera+species for 2 minutes
+  thresholds:           # minimum confidence per species
+    tiger: 0.45
+    leopard: 0.45
+    sloth_bear: 0.45
+    person: 0.6
+  alert_species: [tiger, leopard, sloth_bear]   # add "person" for after-hours intrusion
+
+alarm:
+  enabled: true
+  sound_file: ""            # empty = built-in siren tone
+  duration_seconds: 20
+  relay_serial_port: ""     # e.g. "COM3" for a USB relay driving an outdoor siren
+
+telegram:
+  enabled: false
+  bot_token: "${PREDATORALERT_TELEGRAM_TOKEN}"
+  chat_ids: []              # e.g. ["123456789", "-1001234567890"] (staff, or a staff group)
+
+storage:
+  data_dir: "data"
+  clip_seconds_before: 10
+  clip_seconds_after: 10
+  retention_days: 90
+
+health:
+  camera_offline_seconds: 600
+  heartbeat_hour: 9         # daily "all OK" message at 9 AM; -1 to turn off

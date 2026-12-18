@@ -1,0 +1,230 @@
+"""Main loop: read cameras -> detect -> confirm -> siren + phone alert + log."""
+
+from __future__ import annotations
+
+import argparse
+import logging
+import threading
+import time
+from datetime import datetime
+from pathlib import Path
+
+from predatoralert import __version__
+from predatoralert.alarm import Alarm
+from predatoralert.config import AppConfig, CameraConfig, load_config
+from predatoralert.confirm import ConfirmedAlert, Confirmer
+from predatoralert.detector import Detector, build_detector
+from predatoralert.notify import Notifier, TelegramSender
+from predatoralert.storage import Storage
+from predatoralert.stream import CameraReader
+
+log = logging.getLogger("predatoralert")
+
+SPECIES_LABEL = {"tiger": "TIGER", "leopard": "LEOPARD", "sloth_bear": "SLOTH BEAR", "person": "PERSON"}
+
+
+def alert_text(site: str, alert: ConfirmedAlert) -> str:
+    name = SPECIES_LABEL.get(alert.species, alert.species.upper())
+    when = datetime.fromtimestamp(alert.timestamp).strftime("%d %b %Y, %I:%M:%S %p")
+    return (
+        f"\u26a0\ufe0f {name} detected\n"
+        f"Site: {site}\nCamera: {alert.camera}\nTime: {when}\nConfidence: {alert.confidence:.0%}\n"
+        f"Keep guests indoors and check the camera."
+    )
+
+
+class HealthMonitor:
+    """Camera offline / back online messages and a daily 'all OK' heartbeat."""
+
+    def __init__(self, cfg: AppConfig, notifier: Notifier):
+        self.cfg = cfg
+        self.notifier = notifier
+        self.offline: set[str] = set()
+        self.started = time.time()
+        self.last_heartbeat_day: str | None = None
+
+    def check(self, readers: dict[str, CameraReader], now: float) -> None:
+        limit = self.cfg.health.camera_offline_seconds
+        for name, r in readers.items():
+            if r.finished:
+                continue
+            last = r.last_frame_time or self.started
+            if now - last > limit and name not in self.offline:
+                self.offline.add(name)
+                self.notifier.queue("health", f"\U0001f4f7 Camera OFFLINE: {name} ({self.cfg.site_name}). No video for {int((now - last) // 60)} min.")
+            elif now - last <= limit and name in self.offline:
+                self.offline.discard(name)
+                self.notifier.queue("health", f"\u2705 Camera back online: {name} ({self.cfg.site_name}).")
+        hour = self.cfg.health.heartbeat_hour
+        today = datetime.fromtimestamp(now).strftime("%Y-%m-%d")
+        if hour >= 0 and datetime.fromtimestamp(now).hour == hour and self.last_heartbeat_day != today:
+            self.last_heartbeat_day = today
+            ok = len(readers) - len(self.offline)
+            self.notifier.queue("health", f"\u2705 PredatorAlert running at {self.cfg.site_name}: {ok}/{len(readers)} cameras online.")
+
+
+class Engine:
+    def __init__(self, cfg: AppConfig, detector: Detector, readers: dict[str, CameraReader] | None = None):
+        self.cfg = cfg
+        self.detector = detector
+        self.storage = Storage(cfg.storage.data_dir)
+        self.alarm = Alarm(cfg.alarm, Path(cfg.storage.data_dir))
+        sender = TelegramSender(cfg.telegram) if cfg.telegram.enabled and cfg.telegram.bot_token else None
+        if cfg.telegram.enabled and sender is None:
+            log.warning("Telegram enabled but no bot token set; phone alerts are queued but not sent.")
+        self.notifier = Notifier(self.storage, sender)
+        self.confirmer = Confirmer(cfg.confirm)
+        self.health = HealthMonitor(cfg, self.notifier)
+        clip_span = cfg.storage.clip_seconds_before + cfg.storage.clip_seconds_after + 5
+        self.cameras: dict[str, CameraConfig] = {c.name: c for c in cfg.cameras if c.enabled}
+        self.readers = readers or {c.name: CameraReader(c.name, c.source, clip_seconds=clip_span) for c in self.cameras.values()}
+        self._last_index: dict[str, int] = {}
+        self._last_processed: dict[str, float] = {}
+        self._stop = threading.Event()
+        self._clip_threads: list[threading.Thread] = []
+        self.alerts: list[ConfirmedAlert] = []
+        self.frames_processed = 0
+        self.detect_seconds = 0.0
+
+    def stop(self) -> None:
+        self._stop.set()
+
+    def handle_alert(self, alert: ConfirmedAlert, image) -> None:
+        cam = self.cameras[alert.camera]
+        event_id, snapshot = self.storage.save_event(alert, image, cam.zone)
+        self.alerts.append(alert)
+        self.alarm.trigger(f"{alert.species} on {alert.camera} ({alert.confidence:.0%})")
+        self.notifier.queue("alert", alert_text(self.cfg.site_name, alert), snapshot)
+        log.warning("Event %d saved: %s", event_id, snapshot)
+
+        before = self.cfg.storage.clip_seconds_before
+        after = self.cfg.storage.clip_seconds_after
+        reader = self.readers[alert.camera]
+
+        def save_clip() -> None:
+            self._stop.wait(after)
+            frames = reader.clip_buffer.snapshot(since=alert.timestamp - before)
+            self.storage.attach_clip(event_id, frames, alert.timestamp, snapshot.stem)
+
+        t = threading.Thread(target=save_clip, name=f"clip-{event_id}", daemon=True)
+        t.start()
+        self._clip_threads.append(t)
+
+    def step(self, now: float | None = None) -> None:
+        """Process at most one new frame per camera, respecting process_fps."""
+        now = now or time.time()
+        interval = 1.0 / self.cfg.process_fps
+        for name, reader in self.readers.items():
+            if now - self._last_processed.get(name, 0.0) < interval:
+                continue
+            frame = reader.latest()
+            if frame is None or frame.index == self._last_index.get(name):
+                continue
+            self._last_index[name] = frame.index
+            self._last_processed[name] = now
+            h, w = frame.image.shape[:2]
+            t0 = time.perf_counter()
+            detections = self.detector.detect(frame.image)
+            self.detect_seconds += time.perf_counter() - t0
+            self.frames_processed += 1
+            for alert in self.confirmer.update(name, detections, w, h, self.cameras[name].zone, frame.timestamp):
+                self.handle_alert(alert, frame.image)
+
+    def run(self, max_seconds: float | None = None) -> None:
+        for r in self.readers.values():
+            if not r.is_alive():
+                r.start()
+        self.notifier.start()
+        self.notifier.queue("health", f"\u25b6\ufe0f PredatorAlert {__version__} started at {self.cfg.site_name} with {len(self.readers)} camera(s).")
+        started = time.time()
+        last_health = 0.0
+        last_purge = 0.0
+        try:
+            while not self._stop.is_set():
+                now = time.time()
+                self.step(now)
+                if now - last_health > 30:
+                    self.health.check(self.readers, now)
+                    last_health = now
+                if now - last_purge > 6 * 3600:
+                    self.storage.purge_older_than(self.cfg.storage.retention_days)
+                    last_purge = now
+                if all(r.finished for r in self.readers.values()):
+                    log.info("All video files finished.")
+                    break
+                if max_seconds is not None and now - started > max_seconds:
+                    break
+                time.sleep(0.01)
+        except KeyboardInterrupt:
+            log.info("Stopping (Ctrl+C)")
+        finally:
+            self.shutdown()
+
+    def shutdown(self) -> None:
+        self._stop.set()  # also lets clip threads save immediately
+        for r in self.readers.values():
+            r.stop()
+        for t in self._clip_threads:
+            t.join(timeout=30)
+        self.notifier.drain_once()
+        self.notifier.stop()
+        self.alarm.silence()
+        if self.frames_processed:
+            log.info(
+                "Processed %d frames, %.0f ms per detection on average, %d alert(s).",
+                self.frames_processed,
+                1000 * self.detect_seconds / self.frames_processed,
+                len(self.alerts),
+            )
+        self.storage.close()
+
+
+def cmd_events(cfg: AppConfig, limit: int) -> int:
+    storage = Storage(cfg.storage.data_dir)
+    for e in storage.recent_events(limit):
+        when = datetime.fromtimestamp(e["ts"]).strftime("%Y-%m-%d %H:%M:%S")
+        print(f"#{e['id']:<5} {when}  {e['camera']:<15} {e['species']:<11} {e['confidence']:.0%}  {e['snapshot']}")
+    storage.close()
+    return 0
+
+
+def cmd_test_alert(cfg: AppConfig) -> int:
+    """Sound the siren for 5 s and send a test message, to check the installation."""
+    storage = Storage(cfg.storage.data_dir)
+    alarm = Alarm(cfg.alarm, Path(cfg.storage.data_dir))
+    alarm.cfg.duration_seconds = 5
+    alarm.trigger("test")
+    if cfg.telegram.enabled and cfg.telegram.bot_token:
+        ok = TelegramSender(cfg.telegram).send(f"\U0001f9ea PredatorAlert test message from {cfg.site_name}.", None)
+        print("Telegram:", "sent" if ok else "FAILED (check bot token and chat ids)")
+    else:
+        print("Telegram: not configured")
+    time.sleep(6)
+    storage.close()
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    p = argparse.ArgumentParser(prog="predatoralert", description="Tiger, leopard and sloth bear alarm for CCTV.")
+    p.add_argument("--config", default="config.yaml", help="path to config.yaml")
+    p.add_argument("--events", type=int, metavar="N", help="list the last N events and exit")
+    p.add_argument("--test-alert", action="store_true", help="sound the siren and send a test message")
+    p.add_argument("--max-seconds", type=float, help="stop after this many seconds (testing)")
+    p.add_argument("-v", "--verbose", action="store_true")
+    args = p.parse_args(argv)
+
+    logging.basicConfig(
+        level=logging.DEBUG if args.verbose else logging.INFO,
+        format="%(asctime)s %(levelname)-7s %(name)s: %(message)s",
+    )
+    cfg = load_config(args.config)
+    Path(cfg.storage.data_dir).mkdir(parents=True, exist_ok=True)
+    if args.events:
+        return cmd_events(cfg, args.events)
+    if args.test_alert:
+        return cmd_test_alert(cfg)
+
+    log.info("Loading detector %s (%s)", cfg.detector.weights, cfg.detector.backend)
+    engine = Engine(cfg, build_detector(cfg.detector))
+    engine.run(max_seconds=args.max_seconds)
+    return 0

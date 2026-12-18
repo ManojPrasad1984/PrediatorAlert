@@ -1,0 +1,11 @@
+__pycache__/
+*.pyc
+.venv/
+venv/
+config.yaml
+data/
+*.pt
+*.onnx
+*.mp4
+!tests/**/*.mp4
+.pytest_cache/

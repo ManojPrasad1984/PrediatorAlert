@@ -30,6 +30,7 @@ def config(tmp_path, video):
             "detector": {"backend": "mock"},
             "alarm": {"enabled": True, "duration_seconds": 1},
             "storage": {"data_dir": str(tmp_path / "data"), "clip_seconds_before": 1, "clip_seconds_after": 1},
+            "dashboard": {"enabled": False},
         }
     )
 

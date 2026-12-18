@@ -40,6 +40,28 @@ siren and recording still work and phone alerts are sent when the link returns.
 
 Photos and clips are under `data/events/<date>/`; the log is `data/predatoralert.db`.
 
+## Dashboard
+
+While PredatorAlert runs, open **http://localhost:8080** in a browser. It shows:
+
+* a red banner with a **Silence alarm** button while the siren is sounding,
+* today's tiger, leopard and sloth bear counts, cameras online, and alerts still to check,
+* the live view of every camera, with its alert zone shaded,
+* every alert with its photo and clip, searchable by date, animal, camera and checked/not,
+* **Real** / **False alarm** buttons on each alert. Guards' answers are stored and are
+  the training data that makes the next model better,
+* a **Test siren** button.
+
+To look through past alerts without running the cameras:
+`python -m predatoralert --dashboard-only`
+
+To demo with a video file instead of a camera, set the camera `source` to the file
+and run `python -m predatoralert --loop-video` so it keeps replaying.
+
+To open the dashboard from phones on the resort Wi-Fi, set `dashboard.host: "0.0.0.0"`,
+set a password (`setx PREDATORALERT_DASHBOARD_PASSWORD "..."`), allow Python through the
+Windows firewall, and open `http://<this-PC's-IP>:8080` on the phone.
+
 ### Finding a camera's RTSP address
 
 Use the **sub-stream** (smaller, faster). Typical addresses:
@@ -89,8 +111,9 @@ python -m pytest
 ```
 
 The tests cover the confirmation and zone logic, cooldowns, config validation, the
-offline outbox, Telegram sending, camera-offline alerts, and an end-to-end run on a
-generated video with a scripted detector.
+offline outbox, Telegram sending, camera-offline alerts, the dashboard API (filters,
+feedback, password, no file-path leaks), and an end-to-end run on a generated video
+with a scripted detector.
 
 ## Licence note (read before selling)
 
@@ -112,6 +135,8 @@ predatoralert/
   alarm.py     siren (speaker + optional USB relay)
   notify.py    Telegram sender and the offline outbox
   storage.py   SQLite events, snapshots, clips, retention
+  dashboard.py local web dashboard (standard library only)
+  web/         the dashboard page
 training/      build the dataset from public data and train the model
 tests/
 ```

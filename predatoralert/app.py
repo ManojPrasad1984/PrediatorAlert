@@ -12,6 +12,7 @@ from pathlib import Path
 from predatoralert import __version__
 from predatoralert.alarm import Alarm
 from predatoralert.config import AppConfig, CameraConfig, load_config
+from predatoralert.dashboard import Dashboard
 from predatoralert.confirm import ConfirmedAlert, Confirmer
 from predatoralert.detector import Detector, build_detector
 from predatoralert.notify import Notifier, TelegramSender
@@ -64,7 +65,13 @@ class HealthMonitor:
 
 
 class Engine:
-    def __init__(self, cfg: AppConfig, detector: Detector, readers: dict[str, CameraReader] | None = None):
+    def __init__(
+        self,
+        cfg: AppConfig,
+        detector: Detector,
+        readers: dict[str, CameraReader] | None = None,
+        loop_video: bool = False,
+    ):
         self.cfg = cfg
         self.detector = detector
         self.storage = Storage(cfg.storage.data_dir)
@@ -77,7 +84,10 @@ class Engine:
         self.health = HealthMonitor(cfg, self.notifier)
         clip_span = cfg.storage.clip_seconds_before + cfg.storage.clip_seconds_after + 5
         self.cameras: dict[str, CameraConfig] = {c.name: c for c in cfg.cameras if c.enabled}
-        self.readers = readers or {c.name: CameraReader(c.name, c.source, clip_seconds=clip_span) for c in self.cameras.values()}
+        self.readers = readers or {
+            c.name: CameraReader(c.name, c.source, clip_seconds=clip_span, loop_files=loop_video)
+            for c in self.cameras.values()
+        }
         self._last_index: dict[str, int] = {}
         self._last_processed: dict[str, float] = {}
         self._stop = threading.Event()
@@ -85,6 +95,8 @@ class Engine:
         self.alerts: list[ConfirmedAlert] = []
         self.frames_processed = 0
         self.detect_seconds = 0.0
+        self.started_at: float | None = None
+        self.dashboard: Dashboard | None = Dashboard(cfg, self.storage, self) if cfg.dashboard.enabled else None
 
     def stop(self) -> None:
         self._stop.set()
@@ -135,6 +147,14 @@ class Engine:
             if not r.is_alive():
                 r.start()
         self.notifier.start()
+        self.started_at = time.time()
+        if self.dashboard:
+            try:
+                url = self.dashboard.start()
+                print(f"\n  Dashboard: {url}  (open in a browser)\n", flush=True)
+            except OSError as exc:  # e.g. port already in use: detection must still run
+                log.error("Dashboard could not start on port %s: %s", self.cfg.dashboard.port, exc)
+                self.dashboard = None
         self.notifier.queue("health", f"\u25b6\ufe0f PredatorAlert {__version__} started at {self.cfg.site_name} with {len(self.readers)} camera(s).")
         started = time.time()
         last_health = 0.0
@@ -162,6 +182,8 @@ class Engine:
 
     def shutdown(self) -> None:
         self._stop.set()  # also lets clip threads save immediately
+        if self.dashboard:
+            self.dashboard.stop()
         for r in self.readers.values():
             r.stop()
         for t in self._clip_threads:
@@ -204,12 +226,32 @@ def cmd_test_alert(cfg: AppConfig) -> int:
     return 0
 
 
+def cmd_dashboard_only(cfg: AppConfig) -> int:
+    storage = Storage(cfg.storage.data_dir)
+    dash = Dashboard(cfg, storage)
+    url = dash.start()
+    print(f"\n  Dashboard (review mode, no cameras): {url}\n  Press Ctrl+C to stop.\n", flush=True)
+    try:
+        while True:
+            time.sleep(1)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        dash.stop()
+        storage.close()
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(prog="predatoralert", description="Tiger, leopard and sloth bear alarm for CCTV.")
     p.add_argument("--config", default="config.yaml", help="path to config.yaml")
     p.add_argument("--events", type=int, metavar="N", help="list the last N events and exit")
     p.add_argument("--test-alert", action="store_true", help="sound the siren and send a test message")
     p.add_argument("--max-seconds", type=float, help="stop after this many seconds (testing)")
+    p.add_argument("--loop-video", action="store_true", help="replay video-file cameras forever (demos)")
+    p.add_argument(
+        "--dashboard-only", action="store_true", help="open the dashboard to review past alerts, without cameras"
+    )
     p.add_argument("-v", "--verbose", action="store_true")
     args = p.parse_args(argv)
 
@@ -223,8 +265,10 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_events(cfg, args.events)
     if args.test_alert:
         return cmd_test_alert(cfg)
+    if args.dashboard_only:
+        return cmd_dashboard_only(cfg)
 
     log.info("Loading detector %s (%s)", cfg.detector.weights, cfg.detector.backend)
-    engine = Engine(cfg, build_detector(cfg.detector))
+    engine = Engine(cfg, build_detector(cfg.detector), loop_video=args.loop_video)
     engine.run(max_seconds=args.max_seconds)
     return 0

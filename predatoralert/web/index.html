@@ -1,0 +1,356 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PredatorAlert</title>
+<style>
+  :root {
+    --bg: #0f1412; --panel: #171e1b; --panel2: #1e2723; --line: #2b3631;
+    --text: #e8efe9; --muted: #93a39a; --accent: #4cc38a;
+    --tiger: #ff8c1a; --leopard: #f2c230; --bear: #b07cff; --person: #4ea8ff;
+    --danger: #ff4d4d; --ok: #4cc38a; --warn: #f2c230;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text);
+         font: 15px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+  header { display: flex; align-items: center; gap: 12px; padding: 12px 20px;
+           border-bottom: 1px solid var(--line); background: var(--panel); position: sticky; top: 0; z-index: 5; }
+  .logo { font-weight: 700; font-size: 18px; letter-spacing: .2px; }
+  .logo span { color: var(--accent); }
+  .site { color: var(--muted); }
+  .grow { flex: 1; }
+  .pill { padding: 3px 10px; border-radius: 999px; font-size: 12px; font-weight: 600; border: 1px solid var(--line); }
+  .pill.live { color: var(--ok); border-color: var(--ok); }
+  .pill.review { color: var(--warn); border-color: var(--warn); }
+  #clock { color: var(--muted); font-variant-numeric: tabular-nums; }
+  main { padding: 16px 20px 40px; max-width: 1400px; margin: 0 auto; }
+  h2 { font-size: 15px; text-transform: uppercase; letter-spacing: .08em; color: var(--muted); margin: 26px 0 10px; }
+  button, select, input { font: inherit; color: var(--text); background: var(--panel2);
+                          border: 1px solid var(--line); border-radius: 8px; padding: 7px 12px; }
+  button { cursor: pointer; }
+  button:hover { border-color: var(--muted); }
+  button.primary { background: var(--accent); color: #062014; border-color: var(--accent); font-weight: 600; }
+  button.sel-real { background: #123b25; border-color: var(--ok); color: var(--ok); }
+  button.sel-false { background: #3b1717; border-color: var(--danger); color: #ff9a9a; }
+
+  #alarm { display: none; margin: 16px 0 0; padding: 16px 20px; border-radius: 12px; background: #4a0f0f;
+           border: 2px solid var(--danger); align-items: center; gap: 16px; animation: pulse 1s infinite; }
+  #alarm.on { display: flex; }
+  #alarm strong { font-size: 20px; }
+  #alarm button { background: #fff; color: #4a0f0f; font-weight: 700; border: 0; padding: 10px 18px; }
+  @keyframes pulse { 50% { background: #6d1414; } }
+
+  .stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 12px; margin-top: 16px; }
+  .stat { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 12px 14px; }
+  .stat .label { color: var(--muted); font-size: 13px; }
+  .stat .value { font-size: 26px; font-weight: 700; font-variant-numeric: tabular-nums; }
+  .stat .sub { color: var(--muted); font-size: 12px; }
+
+  .cams { display: grid; grid-template-columns: repeat(auto-fill, minmax(320px, 1fr)); gap: 14px; }
+  .cam { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; overflow: hidden; }
+  .cam .view { aspect-ratio: 16/9; background: #000; display: flex; align-items: center; justify-content: center; color: var(--muted); }
+  .cam .view img { width: 100%; height: 100%; object-fit: contain; display: block; }
+  .cam .meta { display: flex; align-items: center; gap: 8px; padding: 9px 12px; }
+  .dot { width: 10px; height: 10px; border-radius: 50%; background: var(--muted); flex: none; }
+  .dot.ok { background: var(--ok); box-shadow: 0 0 8px var(--ok); }
+  .dot.bad { background: var(--danger); }
+  .cam .name { font-weight: 600; }
+  .cam .age { color: var(--muted); font-size: 13px; margin-left: auto; }
+
+  .filters { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+  .filters .count { color: var(--muted); margin-left: auto; }
+  .events { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 14px; margin-top: 12px; }
+  .ev { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; overflow: hidden; display: flex; flex-direction: column; }
+  .ev.false { opacity: .55; }
+  .ev img { width: 100%; aspect-ratio: 16/10; object-fit: cover; display: block; cursor: zoom-in; background: #000; }
+  .ev .body { padding: 10px 12px; display: grid; gap: 4px; }
+  .ev .top { display: flex; align-items: center; gap: 8px; }
+  .badge { font-size: 12px; font-weight: 700; padding: 2px 8px; border-radius: 6px; color: #111; text-transform: uppercase; }
+  .conf { color: var(--muted); font-size: 13px; }
+  .ev .when { font-variant-numeric: tabular-nums; }
+  .ev .cam-name { color: var(--muted); font-size: 13px; }
+  .ev .actions { display: flex; gap: 6px; padding: 0 12px 12px; }
+  .ev .actions button { flex: 1; padding: 6px 8px; font-size: 13px; }
+  .empty { color: var(--muted); padding: 30px; text-align: center; border: 1px dashed var(--line); border-radius: 12px; }
+  #more { display: none; margin: 16px auto 0; }
+
+  dialog { background: var(--panel); color: var(--text); border: 1px solid var(--line); border-radius: 14px;
+           padding: 0; max-width: min(1100px, 96vw); width: 96vw; }
+  dialog::backdrop { background: rgba(0,0,0,.7); }
+  dialog .head { display: flex; align-items: center; gap: 10px; padding: 12px 16px; border-bottom: 1px solid var(--line); }
+  dialog .media { display: grid; gap: 10px; padding: 12px; }
+  dialog img, dialog video { width: 100%; max-height: 70vh; object-fit: contain; background: #000; border-radius: 8px; }
+  dialog .foot { display: flex; gap: 8px; padding: 0 12px 12px; align-items: center; }
+  dialog a { color: var(--accent); }
+  footer { color: var(--muted); font-size: 13px; display: flex; gap: 12px; align-items: center; flex-wrap: wrap;
+           margin-top: 30px; padding-top: 14px; border-top: 1px solid var(--line); }
+  @media (max-width: 600px) { header { flex-wrap: wrap; } main { padding: 12px; } }
+</style>
+</head>
+<body>
+<header>
+  <div class="logo">Predator<span>Alert</span></div>
+  <div class="site" id="site"></div>
+  <span class="pill" id="mode"></span>
+  <div class="grow"></div>
+  <div id="clock"></div>
+</header>
+<main>
+  <div id="alarm">
+    <strong>ALARM SOUNDING</strong>
+    <span id="alarm-left"></span>
+    <div class="grow"></div>
+    <button id="silence">Silence alarm</button>
+  </div>
+
+  <div class="stats">
+    <div class="stat"><div class="label">Tigers today</div><div class="value" id="s-tiger">0</div></div>
+    <div class="stat"><div class="label">Leopards today</div><div class="value" id="s-leopard">0</div></div>
+    <div class="stat"><div class="label">Sloth bears today</div><div class="value" id="s-bear">0</div></div>
+    <div class="stat"><div class="label">Cameras online</div><div class="value" id="s-cams">-</div><div class="sub" id="s-perf"></div></div>
+    <div class="stat"><div class="label">Alerts to check</div><div class="value" id="s-unchecked">0</div><div class="sub" id="s-false"></div></div>
+  </div>
+
+  <h2>Live cameras</h2>
+  <div class="cams" id="cams"></div>
+
+  <h2>Alerts</h2>
+  <div class="filters">
+    <input type="date" id="f-date" aria-label="Date">
+    <select id="f-species" aria-label="Species">
+      <option value="">All animals</option>
+      <option value="tiger">Tiger</option>
+      <option value="leopard">Leopard</option>
+      <option value="sloth_bear">Sloth bear</option>
+      <option value="person">Person</option>
+    </select>
+    <select id="f-camera" aria-label="Camera"><option value="">All cameras</option></select>
+    <select id="f-feedback" aria-label="Checked">
+      <option value="">Checked or not</option>
+      <option value="none">Not checked yet</option>
+      <option value="real">Marked real</option>
+      <option value="false">Marked false alarm</option>
+    </select>
+    <button id="f-clear">Clear</button>
+    <span class="count" id="ev-count"></span>
+  </div>
+  <div class="events" id="events"></div>
+  <button id="more">Load more</button>
+
+  <footer>
+    <span id="version"></span>
+    <span id="telegram"></span>
+    <div class="grow"></div>
+    <button id="test-alarm">Test siren</button>
+  </footer>
+</main>
+
+<dialog id="viewer">
+  <div class="head">
+    <span class="badge" id="v-badge"></span>
+    <strong id="v-title"></strong>
+    <div class="grow"></div>
+    <button id="v-close">Close</button>
+  </div>
+  <div class="media">
+    <img id="v-img" alt="Alert snapshot">
+    <video id="v-video" controls playsinline></video>
+  </div>
+  <div class="foot">
+    <a id="v-download" download>Download clip</a>
+    <span class="conf" id="v-note"></span>
+  </div>
+</dialog>
+
+<script>
+"use strict";
+const LABEL = { tiger: "Tiger", leopard: "Leopard", sloth_bear: "Sloth bear", person: "Person" };
+const COLOUR = { tiger: "var(--tiger)", leopard: "var(--leopard)", sloth_bear: "var(--bear)", person: "var(--person)" };
+const $ = (id) => document.getElementById(id);
+const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; };
+const label = (s) => LABEL[s] || s;
+let pageSize = 24, offset = 0, lastStatus = null, camsBuilt = "";
+
+function fmtTime(ts) {
+  const d = new Date(ts * 1000);
+  return d.toLocaleString(undefined, { day: "2-digit", month: "short", hour: "2-digit", minute: "2-digit", second: "2-digit" });
+}
+function fmtAge(s) {
+  if (s == null) return "no video yet";
+  if (s < 5) return "live";
+  if (s < 120) return Math.round(s) + " s ago";
+  return Math.round(s / 60) + " min ago";
+}
+async function api(path, opts) {
+  const r = await fetch(path, opts);
+  if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || r.statusText);
+  return r.json();
+}
+function post(path, body) {
+  return api(path, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body || {}) });
+}
+
+// ---------- status ----------
+function buildCams(st) {
+  const key = st.mode + "|" + st.cameras.map(c => c.name).join("|");
+  if (key === camsBuilt) return;
+  camsBuilt = key;
+  const box = $("cams"); box.replaceChildren();
+  for (const c of st.cameras) {
+    const card = el("div", "cam"); card.dataset.name = c.name;
+    const view = el("div", "view");
+    if (st.mode === "live") {
+      const img = el("img"); img.alt = "Live view of " + c.name;
+      img.src = "/stream/" + encodeURIComponent(c.name);
+      img.addEventListener("error", () => setTimeout(() => { img.src = "/stream/" + encodeURIComponent(c.name) + "?t=" + Date.now(); }, 3000));
+      view.append(img);
+    } else {
+      view.textContent = "Detector not running (review mode)";
+    }
+    const meta = el("div", "meta");
+    meta.append(el("span", "dot"), el("span", "name", c.name), el("span", "age", ""));
+    card.append(view, meta);
+    box.append(card);
+  }
+}
+function renderStatus(st) {
+  lastStatus = st;
+  $("site").textContent = st.site;
+  const mode = $("mode"); mode.textContent = st.mode === "live" ? "LIVE" : "REVIEW";
+  mode.className = "pill " + st.mode;
+  $("version").textContent = "PredatorAlert " + st.version;
+  $("telegram").textContent = st.telegram ? "Telegram alerts on" : "Telegram alerts off";
+  $("test-alarm").style.display = st.mode === "live" ? "" : "none";
+  buildCams(st);
+
+  let online = 0;
+  for (const c of st.cameras) {
+    const card = document.querySelector(`.cam[data-name="${CSS.escape(c.name)}"]`);
+    if (!card) continue;
+    const ok = c.connected && c.last_frame_age != null && c.last_frame_age < 30;
+    if (ok) online++;
+    card.querySelector(".dot").className = "dot " + (st.mode !== "live" ? "" : ok ? "ok" : "bad");
+    card.querySelector(".age").textContent = st.mode === "live" ? (c.finished ? "video ended" : fmtAge(c.last_frame_age)) : "";
+  }
+  $("s-cams").textContent = st.mode === "live" ? `${online}/${st.cameras.length}` : "-";
+  $("s-perf").textContent = st.performance.ms_per_frame ? `${st.performance.ms_per_frame} ms per frame` : "";
+  $("s-tiger").textContent = st.today.tiger || 0;
+  $("s-leopard").textContent = st.today.leopard || 0;
+  $("s-bear").textContent = st.today.sloth_bear || 0;
+  $("s-unchecked").textContent = st.today_feedback.unchecked || 0;
+  $("s-false").textContent = (st.today_feedback.false || 0) + " false alarms today";
+
+  const a = $("alarm");
+  a.classList.toggle("on", st.alarm.active);
+  $("alarm-left").textContent = st.alarm.active ? `${st.alarm.seconds_left} s left` : "";
+}
+let lastAlertCount = -1;
+async function pollStatus() {
+  try {
+    const st = await api("/api/status");
+    renderStatus(st);
+    const total = Object.values(st.today).reduce((x, y) => x + y, 0) + (st.today_feedback.false || 0);
+    if (lastAlertCount !== -1 && total !== lastAlertCount) loadEvents(true);
+    lastAlertCount = total;
+  } catch (e) { $("mode").textContent = "OFFLINE"; $("mode").className = "pill"; }
+}
+
+// ---------- events ----------
+function filters() {
+  const p = new URLSearchParams();
+  for (const [k, id] of [["date", "f-date"], ["species", "f-species"], ["camera", "f-camera"], ["feedback", "f-feedback"]]) {
+    if ($(id).value) p.set(k, $(id).value);
+  }
+  return p;
+}
+function eventCard(ev) {
+  const card = el("div", "ev" + (ev.feedback === "false" ? " false" : ""));
+  const img = el("img"); img.loading = "lazy"; img.alt = label(ev.species) + " on " + ev.camera;
+  img.src = `/media/${ev.id}/snapshot.jpg`;
+  img.addEventListener("click", () => openViewer(ev));
+  const body = el("div", "body");
+  const top = el("div", "top");
+  const b = el("span", "badge", label(ev.species)); b.style.background = COLOUR[ev.species] || "#ccc";
+  top.append(b, el("span", "conf", Math.round(ev.confidence * 100) + "%"));
+  body.append(top, el("div", "when", fmtTime(ev.ts)), el("div", "cam-name", ev.camera));
+  const actions = el("div", "actions");
+  const real = el("button", ev.feedback === "real" ? "sel-real" : "", "Real");
+  const fals = el("button", ev.feedback === "false" ? "sel-false" : "", "False alarm");
+  real.title = "The animal was really there"; fals.title = "Nothing there, or a different animal";
+  const setFb = async (value) => {
+    const next = ev.feedback === value ? null : value;
+    await post(`/api/events/${ev.id}/feedback`, { feedback: next });
+    ev.feedback = next;
+    card.replaceWith(eventCard(ev));
+    pollStatus();
+  };
+  real.addEventListener("click", () => setFb("real"));
+  fals.addEventListener("click", () => setFb("false"));
+  actions.append(real, fals);
+  if (ev.has_clip) {
+    const clip = el("button", "", "Clip");
+    clip.addEventListener("click", () => openViewer(ev, true));
+    actions.append(clip);
+  }
+  card.append(img, body, actions);
+  return card;
+}
+async function loadEvents(reset) {
+  if (reset) offset = 0;
+  const p = filters(); p.set("limit", pageSize); p.set("offset", offset);
+  const data = await api("/api/events?" + p.toString());
+  const box = $("events");
+  if (reset) box.replaceChildren();
+  for (const ev of data.items) box.append(eventCard(ev));
+  offset += data.items.length;
+  if (!box.children.length) box.append(el("div", "empty", "No alerts yet. When a tiger, leopard or sloth bear is confirmed, it appears here with its photo and clip."));
+  $("ev-count").textContent = data.total ? `${data.total} alert${data.total === 1 ? "" : "s"}` : "";
+  $("more").style.display = offset < data.total ? "block" : "none";
+  const sel = $("f-camera"), current = sel.value;
+  const names = new Set([...(lastStatus ? lastStatus.cameras.map(c => c.name) : []), ...data.cameras]);
+  if (sel.options.length - 1 !== names.size) {
+    sel.replaceChildren(el("option", "", "All cameras")); sel.options[0].value = "";
+    for (const n of names) { const o = el("option", "", n); o.value = n; sel.append(o); }
+    sel.value = current;
+  }
+}
+
+// ---------- viewer ----------
+function openViewer(ev, focusClip) {
+  const d = $("viewer");
+  const b = $("v-badge"); b.textContent = label(ev.species); b.style.background = COLOUR[ev.species] || "#ccc";
+  $("v-title").textContent = `${ev.camera} · ${fmtTime(ev.ts)} · ${Math.round(ev.confidence * 100)}%`;
+  $("v-img").src = `/media/${ev.id}/snapshot.jpg`;
+  const v = $("v-video"), dl = $("v-download");
+  if (ev.has_clip) {
+    v.style.display = ""; v.src = `/media/${ev.id}/clip.mp4`;
+    dl.style.display = ""; dl.href = v.src;
+    $("v-note").textContent = "If the clip does not play here, download it and open it in VLC.";
+  } else {
+    v.style.display = "none"; v.removeAttribute("src"); dl.style.display = "none";
+    $("v-note").textContent = "The clip is still being saved, or none was recorded.";
+  }
+  d.showModal();
+  if (focusClip && ev.has_clip) v.play().catch(() => {});
+}
+$("v-close").addEventListener("click", () => $("viewer").close());
+$("viewer").addEventListener("close", () => { const v = $("v-video"); v.pause(); });
+
+// ---------- controls ----------
+$("silence").addEventListener("click", async () => { await post("/api/alarm/silence"); pollStatus(); });
+$("test-alarm").addEventListener("click", async () => {
+  try { await post("/api/alarm/test"); pollStatus(); } catch (e) { alert(e.message); }
+});
+for (const id of ["f-date", "f-species", "f-camera", "f-feedback"]) $(id).addEventListener("change", () => loadEvents(true));
+$("f-clear").addEventListener("click", () => { for (const id of ["f-date", "f-species", "f-camera", "f-feedback"]) $(id).value = ""; loadEvents(true); });
+$("more").addEventListener("click", () => loadEvents(false));
+
+function tick() { $("clock").textContent = new Date().toLocaleTimeString(); }
+tick(); setInterval(tick, 1000);
+pollStatus().then(() => loadEvents(true));
+setInterval(pollStatus, 2000);
+setInterval(() => { if (!document.hidden && !$("viewer").open) loadEvents(true); }, 30000);
+</script>
+</body>
+</html>

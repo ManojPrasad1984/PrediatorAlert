@@ -74,6 +74,15 @@ class HealthConfig:
 
 
 @dataclass
+class DashboardConfig:
+    enabled: bool = True
+    host: str = "127.0.0.1"  # "0.0.0.0" lets phones on the resort Wi-Fi open it
+    port: int = 8080
+    username: str = "admin"
+    password: str = ""  # required when host is not 127.0.0.1; or env PREDATORALERT_DASHBOARD_PASSWORD
+
+
+@dataclass
 class AppConfig:
     site_name: str
     cameras: list[CameraConfig]
@@ -84,6 +93,7 @@ class AppConfig:
     telegram: TelegramConfig = field(default_factory=TelegramConfig)
     storage: StorageConfig = field(default_factory=StorageConfig)
     health: HealthConfig = field(default_factory=HealthConfig)
+    dashboard: DashboardConfig = field(default_factory=DashboardConfig)
 
 
 class ConfigError(ValueError):
@@ -144,6 +154,13 @@ def parse_config(raw: dict[str, Any]) -> AppConfig:
     if not 1 <= confirm.frames_needed <= confirm.frames_window:
         raise ConfigError("confirm.frames_needed must be between 1 and confirm.frames_window.")
 
+    dashboard = _build(DashboardConfig, raw.get("dashboard"))
+    dashboard.password = _expand_env(dashboard.password) or os.environ.get("PREDATORALERT_DASHBOARD_PASSWORD", "")
+    if dashboard.enabled and dashboard.host not in ("127.0.0.1", "localhost") and not dashboard.password:
+        raise ConfigError(
+            "dashboard.password is required when the dashboard is open to the network (host is not 127.0.0.1)."
+        )
+
     cfg = AppConfig(
         site_name=str(raw.get("site_name", "Resort")),
         cameras=cameras,
@@ -154,6 +171,7 @@ def parse_config(raw: dict[str, Any]) -> AppConfig:
         telegram=telegram,
         storage=_build(StorageConfig, raw.get("storage")),
         health=_build(HealthConfig, raw.get("health")),
+        dashboard=dashboard,
     )
     if cfg.process_fps <= 0:
         raise ConfigError("process_fps must be above 0.")

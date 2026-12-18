@@ -71,7 +71,10 @@ def write_clip(frames: list[tuple[float, bytes]], path: Path, fps: float = 8.0) 
         return None
     first = cv2.imdecode(np.frombuffer(frames[0][1], np.uint8), cv2.IMREAD_COLOR)
     h, w = first.shape[:2]
-    writer = cv2.VideoWriter(str(path), cv2.VideoWriter_fourcc(*"mp4v"), fps, (w, h))
+    # H.264 ("avc1") plays in every browser; fall back to mp4v where OpenCV lacks it.
+    writer = cv2.VideoWriter(str(path), cv2.VideoWriter_fourcc(*"avc1"), fps, (w, h))
+    if not writer.isOpened():
+        writer = cv2.VideoWriter(str(path), cv2.VideoWriter_fourcc(*"mp4v"), fps, (w, h))
     try:
         for _, jpg in frames:
             img = cv2.imdecode(np.frombuffer(jpg, np.uint8), cv2.IMREAD_COLOR)
@@ -125,7 +128,9 @@ class Storage:
                 self.db.commit()
         return path
 
-    def set_feedback(self, event_id: int, feedback: str) -> None:
+    def set_feedback(self, event_id: int, feedback: str | None) -> None:
+        if feedback not in ("real", "false", None):
+            raise ValueError("feedback must be 'real', 'false' or None")
         with self._lock:
             self.db.execute("UPDATE events SET feedback=? WHERE id=?", (feedback, event_id))
             self.db.commit()
@@ -139,6 +144,73 @@ class Storage:
             ).fetchall()
         keys = ["id", "ts", "camera", "species", "confidence", "snapshot", "clip", "feedback"]
         return [dict(zip(keys, r)) for r in rows]
+
+    EVENT_KEYS = ("id", "ts", "camera", "species", "confidence", "snapshot", "clip", "feedback")
+
+    def query_events(
+        self,
+        limit: int = 50,
+        offset: int = 0,
+        species: str | None = None,
+        camera: str | None = None,
+        since: float | None = None,
+        until: float | None = None,
+        feedback: str | None = None,
+    ) -> tuple[list[dict], int]:
+        """Events newest first with optional filters. Returns (page, total matching)."""
+        where, args = [], []
+        if species:
+            where.append("species = ?")
+            args.append(species)
+        if camera:
+            where.append("camera = ?")
+            args.append(camera)
+        if since is not None:
+            where.append("ts >= ?")
+            args.append(since)
+        if until is not None:
+            where.append("ts < ?")
+            args.append(until)
+        if feedback == "none":
+            where.append("feedback IS NULL")
+        elif feedback:
+            where.append("feedback = ?")
+            args.append(feedback)
+        clause = (" WHERE " + " AND ".join(where)) if where else ""
+        with self._lock:
+            total = self.db.execute(f"SELECT COUNT(*) FROM events{clause}", args).fetchone()[0]
+            rows = self.db.execute(
+                f"SELECT {', '.join(self.EVENT_KEYS)} FROM events{clause} ORDER BY ts DESC LIMIT ? OFFSET ?",
+                [*args, limit, offset],
+            ).fetchall()
+        return [dict(zip(self.EVENT_KEYS, r)) for r in rows], int(total)
+
+    def get_event(self, event_id: int) -> dict | None:
+        with self._lock:
+            row = self.db.execute(
+                f"SELECT {', '.join(self.EVENT_KEYS)} FROM events WHERE id = ?", (event_id,)
+            ).fetchone()
+        return dict(zip(self.EVENT_KEYS, row)) if row else None
+
+    def species_counts(self, since: float) -> dict[str, int]:
+        with self._lock:
+            rows = self.db.execute(
+                "SELECT species, COUNT(*) FROM events WHERE ts >= ? AND (feedback IS NULL OR feedback != 'false') "
+                "GROUP BY species",
+                (since,),
+            ).fetchall()
+        return {s: int(n) for s, n in rows}
+
+    def feedback_counts(self, since: float) -> dict[str, int]:
+        with self._lock:
+            rows = self.db.execute(
+                "SELECT COALESCE(feedback, 'unchecked'), COUNT(*) FROM events WHERE ts >= ? GROUP BY 1", (since,)
+            ).fetchall()
+        return {s: int(n) for s, n in rows}
+
+    def cameras_with_events(self) -> list[str]:
+        with self._lock:
+            return [r[0] for r in self.db.execute("SELECT DISTINCT camera FROM events ORDER BY camera").fetchall()]
 
     def purge_older_than(self, days: int) -> int:
         """Delete event folders and rows older than `days`. Returns folders removed."""

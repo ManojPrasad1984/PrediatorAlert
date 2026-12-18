@@ -67,3 +67,10 @@ storage:
 health:
   camera_offline_seconds: 600
   heartbeat_hour: 9         # daily "all OK" message at 9 AM; -1 to turn off
+
+dashboard:
+  enabled: true
+  host: "127.0.0.1"         # this PC only. "0.0.0.0" = phones on the resort Wi-Fi can open it (needs a password)
+  port: 8080                # open http://localhost:8080
+  username: "admin"
+  password: "${PREDATORALERT_DASHBOARD_PASSWORD}"

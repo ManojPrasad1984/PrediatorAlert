@@ -5,36 +5,107 @@ import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.IOException
+import java.io.InputStream
 import java.net.HttpRetryException
 import java.net.HttpURLConnection
 import java.net.InetAddress
 import java.net.URI
-import java.util.Base64
 import java.util.UUID
 
-/**
- * Where alerts go. With a [siteId] it talks to the hub on Azure (predatoralert.hub),
- * without one to the WatchDog alert server (central), which calls and messages people.
- */
-data class ServerConfig(val url: String, val key: String, val siteId: String, val siteName: String) {
-    val isHub get() = siteId.isNotBlank()
+/** The owner's server. The key belongs to this phone alone and comes from [link]. */
+data class ServerConfig(val url: String, val key: String) {
+    fun problem(): String? = addressProblem(url) ?: if (key.isBlank()) "This phone is not linked yet." else null
 
-    /** Keys and photos may travel without encryption only inside the building. */
-    fun problem(): String? {
-        val u = try { URI(url.trim()) } catch (_: Exception) { return "The server address is not valid." }
-        val host = u.host ?: return "The server address must look like https://server.example.com"
-        if (key.isBlank()) return "The site key is missing."
-        if (u.scheme == "https") return null
-        if (u.scheme == "http" && isPrivate(host)) return null
-        return "The server address must start with https://"
-    }
+    companion object {
+        /** Keys and photos may travel without encryption only inside the building. */
+        fun addressProblem(url: String): String? {
+            val u = try { URI(url.trim()) } catch (_: Exception) { return "The server address is not valid." }
+            val host = u.host ?: return "The server address must look like https://server.example.com"
+            if (u.scheme == "https") return null
+            if (u.scheme == "http" && isPrivate(host)) return null
+            return "The server address must start with https://"
+        }
 
-    private fun isPrivate(host: String): Boolean {
-        if (host == "localhost") return true
-        if (!Regex("""\d{1,3}(\.\d{1,3}){3}""").matches(host)) return false
-        val a = try { InetAddress.getByName(host) } catch (_: Exception) { return false }
-        return a.isSiteLocalAddress || a.isLoopbackAddress
+        private fun isPrivate(host: String): Boolean {
+            if (host == "localhost") return true
+            if (!Regex("""\d{1,3}(\.\d{1,3}){3}""").matches(host)) return false
+            val a = try { InetAddress.getByName(host) } catch (_: Exception) { return false }
+            return a.isSiteLocalAddress || a.isLoopbackAddress
+        }
     }
+}
+
+/** What the owner's app shows as a code or a QR picture: https://server/link?code=12345678 */
+data class LinkCode(val server: String?, val code: String) {
+    companion object {
+        /** Null if the text is something else, for example another QR code. */
+        fun parse(text: String): LinkCode? {
+            val t = text.trim()
+            if ("://" !in t) return t.filter { !it.isWhitespace() && it != '-' }.takeIf { Regex("""\d{8}""").matches(it) }?.let { LinkCode(null, it) }
+            val u = try { URI(t) } catch (_: Exception) { return null }
+            val code = Regex("""(?:^|&)code=(\d{8})(?:&|$)""").find(u.rawQuery.orEmpty())?.groupValues?.get(1) ?: return null
+            if (u.host == null || u.path != "/link") return null
+            val server = "${u.scheme}://${u.host}" + if (u.port > 0) ":${u.port}" else ""
+            return LinkCode(server, code).takeIf { ServerConfig.addressProblem(server) == null }
+        }
+    }
+}
+
+class Linked(val config: ServerConfig, val siteName: String)
+
+/** Trades the code for this phone's own key. Throws [IOException] with a text for the person. */
+fun link(server: String, code: String, device: String, version: String): Linked {
+    val url = server.trim().trimEnd('/')
+    ServerConfig.addressProblem(url)?.let { throw IOException(it) }
+    val body = JSONObject().put("code", code).put("device_name", device.take(80)).put("app_version", version)
+    val r = post("$url/v1/link", null, "application/json", body.toString().toByteArray())
+    val key = r.json?.optString("key").orEmpty()
+    if (r.code == 200 && key.isNotEmpty()) return Linked(ServerConfig(url, key), r.json!!.optString("site_name"))
+    throw IOException(
+        r.json?.optString("detail")?.takeIf { it.isNotEmpty() } ?: when (r.code) {
+            0 -> "The server does not answer. Check this phone's internet."
+            404 -> "This code is wrong or too old. Make a new one in the owner app."
+            429 -> "Too many tries. Wait ten minutes."
+            else -> "The server answered with an error (${r.code})."
+        },
+    )
+}
+
+/** [on] is false when the person turned the camera off on this phone. */
+data class CameraReport(val id: String, val name: String, val online: Boolean, val on: Boolean = true)
+data class PhoneReport(val cameras: List<CameraReport>, val battery: Int, val charging: Boolean, val temperature: Float)
+
+private class Reply(val code: Int, val json: JSONObject?)
+
+private fun post(url: String, key: String?, type: String, body: ByteArray): Reply = try {
+    val c = URI(url).toURL().openConnection() as HttpURLConnection
+    try {
+        c.requestMethod = "POST"
+        c.instanceFollowRedirects = false // never hand the key to another address
+        c.connectTimeout = 10_000
+        c.readTimeout = 40_000 // a server that is asleep takes a few seconds to wake
+        c.doOutput = true
+        c.setFixedLengthStreamingMode(body.size)
+        if (key != null) c.setRequestProperty("Authorization", "Bearer ${key.trim()}")
+        c.setRequestProperty("Content-Type", type)
+        c.outputStream.use { it.write(body) }
+        val code = c.responseCode
+        val text = (if (code < 400) c.inputStream else c.errorStream)?.use { String(it.readUpTo(100_000)) }.orEmpty()
+        Reply(code, try { JSONObject(text) } catch (_: Exception) { null })
+    } finally {
+        c.disconnect()
+    }
+} catch (e: HttpRetryException) {
+    Reply(e.responseCode(), null) // how Java reports a 401
+} catch (_: IOException) {
+    Reply(0, null)
+}
+
+private fun InputStream.readUpTo(limit: Int): ByteArray {
+    val out = ByteArrayOutputStream()
+    val b = ByteArray(8192)
+    while (out.size() < limit) { val n = read(b); if (n < 0) break; out.write(b, 0, n) }
+    return out.toByteArray()
 }
 
 enum class SendState { NOT_SET_UP, WAITING, OK, UNREACHABLE, KEY_REFUSED, SERVER_ERROR }
@@ -43,15 +114,22 @@ enum class SendState { NOT_SET_UP, WAITING, OK, UNREACHABLE, KEY_REFUSED, SERVER
  * Sends alerts and health messages. They are written to [dir] first and removed only
  * when the server has them, so nothing is lost without internet. Newest goes first.
  */
-class Uplink(private val dir: File, private val config: () -> ServerConfig?, private val version: String, private val maxBytes: Long = 100_000_000) {
+class Uplink(
+    private val dir: File,
+    private val config: () -> ServerConfig?,
+    private val version: String,
+    private val maxBytes: Long = 100_000_000,
+    /** Every answer brings news: the site's name and which cameras the owner turned off. */
+    private val onNews: (JSONObject) -> Unit = {},
+) {
     @Volatile var state = SendState.WAITING; private set
     @Volatile var lastOk = 0L; private set
     private val sendLock = Any()
 
     init { dir.mkdirs() }
 
-    fun queueAlert(id: Long, alert: Alert, photos: List<ByteArray>) = queue(
-        JSONObject().put("kind", "detection").put("event_id", id).put("ts", alert.time)
+    fun queueAlert(cameraId: String, alert: Alert, photos: List<ByteArray>, test: Boolean = false) = queue(
+        JSONObject().put("kind", "detection").put("ts", alert.time).put("camera_id", cameraId).put("test", test)
             .put("camera", alert.camera.take(80)).put("species", alert.species).put("rule", alert.rule.take(100))
             .put("confidence", alert.confidence.toDouble().coerceIn(0.0, 1.0)),
         photos.filter { it.size <= MAX_PHOTO }.take(3),
@@ -103,12 +181,11 @@ class Uplink(private val dir: File, private val config: () -> ServerConfig?, pri
         while (true) {
             val f = waiting().firstOrNull() ?: break // asks again each time: a newer one goes first
             val report = try { JSONObject(f.readText()) } catch (_: Exception) { remove(f); continue }
-            if (cfg.isHub && report.getString("kind") == "health") { remove(f); continue } // the hub shows heartbeats only
             val uid = report.getString("uid")
             val photos = (0 until report.optInt("photos")).mapNotNull { i ->
                 try { File(dir, "$uid.$i.jpg").readBytes() } catch (_: IOException) { null }
             }
-            val code = if (cfg.isHub) sendToHub(cfg, report, photos) else sendToCentral(cfg, report, photos)
+            val code = send(cfg, report, photos)
             when {
                 code == 200 -> remove(f)
                 code == 400 || code == 413 || code == 422 -> remove(f) // it will never be accepted: do not block the others
@@ -118,36 +195,28 @@ class Uplink(private val dir: File, private val config: () -> ServerConfig?, pri
         true
     }
 
-    /** [cameras]: name to online. */
-    fun heartbeat(cameras: Map<String, Boolean>, now: Double): Boolean = synchronized(sendLock) {
+    fun heartbeat(phone: PhoneReport): Boolean = synchronized(sendLock) {
         val cfg = config()
         if (cfg == null || cfg.problem() != null) {
             state = SendState.NOT_SET_UP
             return false
         }
-        val code = if (cfg.isHub) {
-            val body = JSONObject().put("type", "heartbeat").put("site_id", cfg.siteId).put("ts", now)
-                .put("site_name", cfg.siteName).put("sent_by", "watchdog-android/$version")
-                .put("cameras", JSONObject(cameras))
-            post(cfg, "/api/ingest", "application/json", body.toString().toByteArray())
-        } else {
-            val body = JSONObject().put("cameras_total", cameras.size)
-                .put("cameras_offline", JSONArray(cameras.filterValues { !it }.keys.toList()))
-            post(cfg, "/v1/heartbeat", "application/json", body.toString().toByteArray())
-        }
-        return code == 200
+        val on = phone.cameras.filter { it.on }
+        val body = JSONObject().put("cameras_total", on.size)
+            .put("cameras_offline", JSONArray(on.filter { !it.online }.map { it.name }))
+            .put("cameras", JSONArray(phone.cameras.map { JSONObject().put("id", it.id).put("name", it.name).put("online", it.online).put("on", it.on) }))
+            .put("battery", phone.battery).put("charging", phone.charging).put("temp_c", phone.temperature.toDouble()).put("app_version", version)
+        return post(cfg, "/v1/heartbeat", "application/json", body.toString().toByteArray()) == 200
     }
 
-    private fun sendToHub(cfg: ServerConfig, r: JSONObject, photos: List<ByteArray>): Int {
-        val body = JSONObject().put("type", "event").put("site_id", cfg.siteId).put("sent_by", "watchdog-android/$version")
-        for (k in listOf("event_id", "ts", "camera", "species", "confidence")) body.put(k, r.get(k))
-        photos.firstOrNull()?.let { body.put("snapshot_jpeg_b64", Base64.getEncoder().encodeToString(it)) }
-        return post(cfg, "/api/ingest", "application/json", body.toString().toByteArray())
+    /** One small picture, so the owner sees what each camera sees. */
+    fun cameraPhoto(cameraId: String, jpeg: ByteArray): Boolean = synchronized(sendLock) {
+        val cfg = config()
+        cfg != null && cfg.problem() == null && post(cfg, "/v1/camera-photo?camera=$cameraId", "image/jpeg", jpeg) == 200
     }
 
-    private fun sendToCentral(cfg: ServerConfig, r: JSONObject, photos: List<ByteArray>): Int {
+    private fun send(cfg: ServerConfig, r: JSONObject, photos: List<ByteArray>): Int {
         r.remove("photos")
-        r.remove("event_id")
         r.put("sent_at", System.currentTimeMillis() / 1000.0)
         val boundary = "watchdog" + UUID.randomUUID().toString().replace("-", "")
         val out = ByteArrayOutputStream()
@@ -163,34 +232,15 @@ class Uplink(private val dir: File, private val config: () -> ServerConfig?, pri
     }
 
     private fun post(cfg: ServerConfig, path: String, type: String, body: ByteArray): Int {
-        val code = try {
-            val c = URI(cfg.url.trim().trimEnd('/') + path).toURL().openConnection() as HttpURLConnection
-            try {
-                c.requestMethod = "POST"
-                c.instanceFollowRedirects = false // never hand the key to another address
-                c.connectTimeout = 10_000
-                c.readTimeout = 40_000 // a hub that is asleep takes a few seconds to wake
-                c.doOutput = true
-                c.setFixedLengthStreamingMode(body.size)
-                c.setRequestProperty("Authorization", "Bearer ${cfg.key.trim()}")
-                c.setRequestProperty("Content-Type", type)
-                c.outputStream.use { it.write(body) }
-                c.responseCode
-            } finally {
-                c.disconnect()
-            }
-        } catch (e: HttpRetryException) {
-            e.responseCode() // how Java reports a 401
-        } catch (_: IOException) {
-            0
-        }
-        state = when (code) {
+        val r = post(cfg.url.trim().trimEnd('/') + path, cfg.key, type, body)
+        state = when (r.code) {
             200 -> { lastOk = System.currentTimeMillis(); SendState.OK }
             0 -> SendState.UNREACHABLE
             401, 403 -> SendState.KEY_REFUSED
             else -> SendState.SERVER_ERROR
         }
-        return code
+        if (r.code == 200) r.json?.let(onNews)
+        return r.code
     }
 
     companion object {

@@ -16,8 +16,8 @@ import app.watchdog.core.RgbaImage
 import java.util.concurrent.Executors
 
 /** The phone's own back camera: for a truck, a shop or a house without CCTV. Call start and stop on the main thread. */
-class PhoneCameraSource(private val context: Context, private val owner: LifecycleOwner, private val allowed: Boolean) :
-    FrameSource("Phone camera") {
+class PhoneCameraSource(private val context: Context, id: String, name: String, private val owner: LifecycleOwner, private val allowed: Boolean) :
+    FrameSource(id, name) {
     private val executor = Executors.newSingleThreadExecutor()
     private var provider: ProcessCameraProvider? = null
     private var turning: OrientationEventListener? = null

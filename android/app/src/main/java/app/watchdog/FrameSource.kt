@@ -14,7 +14,7 @@ enum class CameraState(val label: String) {
 }
 
 /** A camera that keeps only its newest picture. */
-abstract class FrameSource(val name: String) {
+abstract class FrameSource(val id: String, val name: String) {
     /** Seconds between pictures worth converting. Longer when the phone is hot. */
     @Volatile var interval = 1 / 3.0
     @Volatile var state = CameraState.CONNECTING

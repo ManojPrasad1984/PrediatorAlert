@@ -23,7 +23,7 @@ import java.util.concurrent.TimeUnit
 import kotlin.concurrent.thread
 
 /** One camera of a recorder, or an IP camera, over the local network. Reconnects for ever, except after a refused password. */
-class RtspSource(context: Context, name: String, private val url: String, private val guard: LoginGuard) : FrameSource(name) {
+class RtspSource(context: Context, id: String, name: String, private val url: String, private val guard: LoginGuard) : FrameSource(id, name) {
     private val maxWidth = pictureWidth(context)
     @Volatile private var stopped = false
     @Volatile private var client: RtspClient? = null

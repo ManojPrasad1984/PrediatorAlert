@@ -39,5 +39,13 @@ fun RgbaImage.toJpeg(maxWidth: Int, mark: Detection? = null): ByteArray {
         c.drawRect(left, top, left + p.measureText(text) + 12, top + p.textSize * 1.4f, p)
         c.drawText(text, left + 6, top + p.textSize * 1.05f, p.apply { color = Color.WHITE })
     }
-    return ByteArrayOutputStream().also { bitmap.compress(Bitmap.CompressFormat.JPEG, 82, it); bitmap.recycle() }.toByteArray()
+    try {
+        for (quality in listOf(82, 65)) {
+            val out = ByteArrayOutputStream().also { bitmap.compress(Bitmap.CompressFormat.JPEG, quality, it) }.toByteArray()
+            if (out.size < 200_000) return out // the free database keeps these
+        }
+        return ByteArrayOutputStream().also { bitmap.compress(Bitmap.CompressFormat.JPEG, 45, it) }.toByteArray()
+    } finally {
+        bitmap.recycle()
+    }
 }

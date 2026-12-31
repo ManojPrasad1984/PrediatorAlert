@@ -23,7 +23,7 @@ class Ui(private val c: Context) {
     fun color(id: Int) = c.getColor(id)
 
     private fun shape(fill: Int, stroke: Int? = null) = GradientDrawable().apply {
-        cornerRadius = dp(12).toFloat()
+        cornerRadius = dp(14).toFloat()
         setColor(fill)
         stroke?.let { setStroke(dp(1), it) }
     }
@@ -40,7 +40,7 @@ class Ui(private val c: Context) {
     }
 
     fun card(vararg children: View) = column(*children, pad = 16).apply {
-        background = shape(color(R.color.card), color(R.color.line))
+        background = shape(color(R.color.card))
         layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { bottomMargin = dp(12) }
     }
 
@@ -68,9 +68,32 @@ class Ui(private val c: Context) {
         setTextColor(color(if (main) R.color.on_accent else R.color.accent))
         background = RippleDrawable(
             ColorStateList.valueOf(color(R.color.line)),
-            if (main) shape(color(R.color.accent)) else shape(color(R.color.card), color(R.color.accent)), null,
+            if (main) shape(color(R.color.accent)) else shape(0, color(R.color.line)), shape(color(R.color.ink)),
         )
         layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(10) }
+        setOnClickListener { onClick() }
+    }
+
+    /** A quiet action. */
+    fun link(s: String, onClick: () -> Unit) = text(s, 16f, bold = true).apply {
+        gravity = Gravity.CENTER_VERTICAL
+        minHeight = dp(48)
+        isClickable = true
+        isFocusable = true
+        setOnClickListener { onClick() }
+    }
+
+    /** A coloured line of text: something is fine, or needs attention. */
+    fun badge(s: String, good: Boolean) = text(s, 15f, if (good) R.color.good else R.color.bad).apply {
+        background = shape(color(if (good) R.color.good_bg else R.color.bad_bg))
+        setPadding(dp(12), dp(8), dp(12), dp(8))
+    }
+
+    /** A row that opens another page. */
+    fun item(title: String, detail: String, onClick: () -> Unit) = card(heading(title), note(detail)).apply {
+        isClickable = true
+        isFocusable = true
+        foreground = RippleDrawable(ColorStateList.valueOf(color(R.color.line)), null, shape(color(R.color.ink)))
         setOnClickListener { onClick() }
     }
 
@@ -98,13 +121,15 @@ class Ui(private val c: Context) {
         textSize = 16f
         minHeight = dp(48)
         isSaveEnabled = false // a password must not end up in the saved state
+        background = shape(color(R.color.bg), color(R.color.line))
+        setPadding(dp(12), dp(10), dp(12), dp(10))
         importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO
     }
 
     fun labelled(label: String, field: EditText) = column(note(label), field).apply {
         field.id = View.generateViewId()
         (getChildAt(0) as TextView).labelFor = field.id
-        setPadding(0, dp(8), dp(8), 0)
+        setPadding(0, dp(8), 0, 0)
     }
 }
 

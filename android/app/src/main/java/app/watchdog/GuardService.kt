@@ -28,21 +28,24 @@ import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.LifecycleService
 import app.watchdog.core.Alert
+import app.watchdog.core.CameraReport
 import app.watchdog.core.CoverMonitor
 import app.watchdog.core.Detector
 import app.watchdog.core.MotionGate
 import app.watchdog.core.Pace
+import app.watchdog.core.PhoneReport
 import app.watchdog.core.RuleWatcher
 import app.watchdog.core.SendState
 import app.watchdog.core.Uplink
 import app.watchdog.core.YoloModel
 import app.watchdog.core.smallGrey
 import java.io.File
+import java.util.concurrent.ConcurrentHashMap
 import kotlin.concurrent.thread
 
 /** What the screen shows. Written by the service, read by the activity. */
 object Status {
-    class Camera(val name: String) {
+    class Camera(val id: String, val name: String) {
         @Volatile var state = CameraState.CONNECTING
         @Volatile var preview: Bitmap? = null
         @Volatile var checkSeconds = 0.0
@@ -86,7 +89,8 @@ class GuardService : LifecycleService() {
     private inner class Session(val sources: List<FrameSource>) {
         @Volatile var stopped = false
         @Volatile var lastLoop = SystemClock.elapsedRealtime()
-        @Volatile var cameraStates: Map<String, Boolean> = emptyMap()
+        val photoWanted: MutableSet<String> = ConcurrentHashMap.newKeySet()
+        val photos = ConcurrentHashMap<String, ByteArray>()
         val threads = listOf(
             thread(name = "detect", start = false) { detectLoop(this) },
             thread(name = "uplink", start = false) { uplinkLoop(this) },
@@ -96,7 +100,7 @@ class GuardService : LifecycleService() {
     override fun onCreate() {
         super.onCreate()
         settings = Settings(this)
-        uplink = Uplink(File(filesDir, "outbox"), settings::server, BuildConfig.VERSION_NAME)
+        uplink = Uplink(File(filesDir, "outbox"), settings::server, BuildConfig.VERSION_NAME, onNews = settings::news)
         log = AlertLog(this)
         channels(this)
     }
@@ -121,7 +125,7 @@ class GuardService : LifecycleService() {
     /** Returns whether the phone's own camera may be used: Android allows that only if the app was opened first. */
     private fun goForeground(): Boolean {
         val n = notification()
-        val wants = settings.phoneCamera &&
+        val wants = settings.usesPhoneCamera &&
             ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
         if (wants) try {
             ServiceCompat.startForeground(
@@ -147,13 +151,13 @@ class GuardService : LifecycleService() {
         wifiLock = (applicationContext.getSystemService(WIFI_SERVICE) as WifiManager)
             .createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "watchdog:guard").apply { acquire() }
         val guard = settings.loginGuard()
-        val sources = settings.cameras().map { c ->
-            if (c.url == null) PhoneCameraSource(this, this, cameraAllowed) else RtspSource(this, c.name, c.url, guard)
+        val sources = settings.watched().map { c ->
+            if (c.url == null) PhoneCameraSource(this, c.id, c.name, this, cameraAllowed) else RtspSource(this, c.id, c.name, c.url, guard)
         }
-        Status.cameras = sources.map { Status.Camera(it.name) }
+        Status.cameras = sources.map { Status.Camera(it.id, it.name) }
         Status.running = true
         if (cameraAllowed) getSystemService(NotificationManager::class.java).cancel(ID_TAP)
-        else if (settings.phoneCamera) uplink.queueHealth("The phone restarted. Someone must open WatchDog on it to turn the camera back on.", now())
+        else if (settings.usesPhoneCamera) uplink.queueHealth("The phone restarted. Someone must open WatchDog on it to turn the camera back on.", now())
         session = Session(sources).also { s ->
             sources.forEach { it.start() }
             s.threads.forEach { it.start() }
@@ -196,7 +200,6 @@ class GuardService : LifecycleService() {
                 val state = s.sources.associate { it.name to PerCamera() }
                 val alarmHere = settings.alarmHere
                 val loadTest = settings.loadTest
-                val photoWidth = if (settings.server()?.isHub == true) 640 else 1280 // the hub's free database is small
                 var statusAt = 0L
                 while (!s.stopped) {
                     s.lastLoop = SystemClock.elapsedRealtime()
@@ -213,7 +216,7 @@ class GuardService : LifecycleService() {
                         val frame = source.take() ?: continue
                         idle = false
                         s.lastLoop = SystemClock.elapsedRealtime()
-                        look(source.name, frame, state.getValue(source.name), detector, rules, alarmHere, photoWidth, loadTest)
+                        look(source, frame, state.getValue(source.name), detector, rules, alarmHere, loadTest)
                         val st = state.getValue(source.name)
                         st.pace.checked(now())
                         view?.checkSeconds = st.pace.seconds
@@ -223,6 +226,7 @@ class GuardService : LifecycleService() {
                             if (st.toldBehind) health("${source.name} is checked only every ${st.pace.seconds.toInt()} seconds. This phone has too much to do or is too hot.")
                         }
                         if (Status.screenOpen) view?.preview = frame.image.toBitmap(480)
+                        if (s.photoWanted.remove(source.id)) s.photos[source.id] = frame.image.toJpeg(640)
                     }
                     if (idle) Thread.sleep(30)
                 }
@@ -240,8 +244,9 @@ class GuardService : LifecycleService() {
     }
 
     private fun look(
-        camera: String, frame: Frame, st: PerCamera, detector: Detector, rules: RuleWatcher, alarmHere: Boolean, photoWidth: Int, loadTest: Boolean,
+        source: FrameSource, frame: Frame, st: PerCamera, detector: Detector, rules: RuleWatcher, alarmHere: Boolean, loadTest: Boolean,
     ) {
+        val camera = source.name
         val grey = smallGrey(frame.image)
         if (st.cover.update(grey, frame.time)) health("$camera may be covered, or the lights went out. Please check it.")
         val worth = st.motion.shouldDetect(grey, frame.time) || loadTest
@@ -252,21 +257,21 @@ class GuardService : LifecycleService() {
         Status.detectMs = if (Status.detectMs == 0.0) ms else Status.detectMs * 0.9 + ms * 0.1
         if (found.isNotEmpty()) st.motion.targetSeen(frame.time)
         if (loadTest) return
-        for (alert in rules.update(camera, found, frame.time)) raise(alert, frame, st, alarmHere, photoWidth)
+        for (alert in rules.update(camera, found, frame.time)) raise(source.id, alert, frame, st, alarmHere)
         while (st.before.isNotEmpty() && frame.time - st.before.first().first > 4) st.before.removeFirst()
-        if (st.before.isEmpty() || frame.time - st.before.last().first >= 1) st.before.addLast(frame.time to frame.image.toJpeg(minOf(960, photoWidth)))
+        if (st.before.isEmpty() || frame.time - st.before.last().first >= 1) st.before.addLast(frame.time to frame.image.toJpeg(960))
     }
 
-    private fun raise(alert: Alert, frame: Frame, st: PerCamera, alarmHere: Boolean, photoWidth: Int) {
-        val photo = frame.image.toJpeg(photoWidth, alert.detection)
+    private fun raise(cameraId: String, alert: Alert, frame: Frame, st: PerCamera, alarmHere: Boolean) {
+        val photo = frame.image.toJpeg(1280, alert.detection)
         val id = System.currentTimeMillis()
-        uplink.queueAlert(id, alert, listOf(photo) + st.before.map { it.second }.takeLast(2).reversed())
+        if (settings.linked) uplink.queueAlert(cameraId, alert, listOf(photo) + st.before.map { it.second }.takeLast(2).reversed())
         synchronized(wake) { wake.notifyAll() } // send it now
         log.save(id, alert, photo)
         Status.lastAlert = id
         val title = "${label(alert.species)} on ${alert.camera}"
         tell(this, ID_ALERT, title, "${(alert.confidence * 100).toInt()}% sure. Check the camera before going outside.", photo)
-        if (alarmHere) soundAlarm()
+        if (alarmHere && cameraId !in settings.muted) soundAlarm()
         Log.w(TAG, title)
     }
 
@@ -299,13 +304,13 @@ class GuardService : LifecycleService() {
 
     private val wake = Object()
 
-    private fun health(text: String) = if (settings.loadTest) Unit else uplink.queueHealth("$text (${settings.siteName})", now())
+    private fun health(text: String) = if (settings.loadTest || !settings.linked) Unit else uplink.queueHealth("$text", now())
 
     private fun uplinkLoop(s: Session) {
         val phone = PhoneWatch(::health)
         val offline = HashSet<String>()
         val started = now()
-        var beat = 0L
+        var beat = ""
         var wait = 2000L
         while (!s.stopped) {
             try {
@@ -324,18 +329,21 @@ class GuardService : LifecycleService() {
                     }
                 }
                 var ok = uplink.drain()
-                // The free hub sleeps between messages. If every phone reports when the hour strikes,
+                // The free server sleeps between messages. If every phone reports when the hour strikes,
                 // it wakes once an hour, however many phones there are.
-                val period = (t / if (settings.server()?.isHub == true) 3600 else 300).toLong()
-                val clock = SystemClock.elapsedRealtime()
-                if (ok && period != beat) {
-                    ok = uplink.heartbeat(s.sources.associate { it.name to (it.name !in offline) }, t)
-                    if (ok) beat = period
+                val live = s.sources.filter { it.name !in offline }.map { it.id }.toSet()
+                val report = settings.cameras.map { CameraReport(it.id, it.name, it.id in live, !it.off) }
+                val current = "${(t / settings.heartbeatSeconds).toLong()} $report"
+                if (ok && settings.server() != null && current != beat) {
+                    val phoneNow = phoneStatus(this)
+                    ok = uplink.heartbeat(PhoneReport(report, phoneNow.percent, phoneNow.plugged, phoneNow.temperature))
+                    if (ok) beat = current
                 }
+                if (ok) cameraPhotos(s)
                 wait = if (ok || uplink.state == SendState.NOT_SET_UP) 2000L else minOf(60_000L, wait * 2)
                 Status.server = uplink.state
                 Status.waiting = uplink.waitingCount()
-                if (clock - s.lastLoop > 120_000) { // detection hangs: only a fresh start helps
+                if (SystemClock.elapsedRealtime() - s.lastLoop > 120_000) { // detection hangs: only a fresh start helps
                     Log.e(TAG, "Detection hangs, restarting")
                     Process.killProcess(Process.myPid())
                 }
@@ -347,6 +355,17 @@ class GuardService : LifecycleService() {
                 wait = 30_000L
                 try { Thread.sleep(wait) } catch (_: InterruptedException) { return }
             }
+        }
+    }
+
+    /** One picture of each camera a day, so the owner sees in the owner's app what it sees. */
+    private fun cameraPhotos(s: Session) {
+        if (settings.server() == null) return
+        val day = System.currentTimeMillis() - 24 * 3600_000L
+        for (c in s.sources) if (settings.photoSent(c.id) < day && c.state == CameraState.LIVE) s.photoWanted += c.id
+        for ((id, photo) in s.photos) {
+            settings.photoSent(id, if (uplink.cameraPhoto(id, photo)) System.currentTimeMillis() else day + 600_000) // failed: again in ten minutes
+            s.photos.remove(id)
         }
     }
 

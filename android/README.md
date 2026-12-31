@@ -4,7 +4,7 @@ Turns an Android phone on a charger into the site detector, in place of a PC. It
 CCTV recorder or IP cameras over the local network (or uses the phone's own camera), looks
 for animals and people on the phone, and contacts the server only for an alert and a heartbeat.
 
-* `core/`: detection, movement check, alert rules, recorder login, sending. Plain Kotlin, so
+* `core/`: detection, movement check, alert rules, finding and reading cameras, linking, sending. Plain Kotlin, so
   it is tested on any computer against the Python version.
 * `app/`: the Android app. Android 8.0 or newer, 64-bit and 32-bit ARM.
 
@@ -21,28 +21,38 @@ It uses the same models at full precision and the same rules as `predatoralert/`
    ```
 2. Install JDK 21, Gradle 8.14 and the Android SDK (platform 36), and set `ANDROID_HOME`.
 3. `cd android && gradle :app:assembleRelease`. The APK is in `app/build/outputs/apk/release/`.
-   It is signed with the build computer's debug key: fine for tests, not for clients.
+   `-PwatchdogServer=https://...` builds in the owner's server, so clients only type a code.
+   Set `WATCHDOG_KEYSTORE` and `WATCHDOG_KEYSTORE_PASSWORD` to sign with the shared test key, or
+   an update does not install over an older version. The store version needs its own key.
 
 ## Test
 
-`gradle -PcoreOnly=1 :core:test` needs no Android SDK. Two tests do more when told to:
+`gradle -PcoreOnly=1 :core:test --rerun` needs no Android SDK. Some tests do more when told to:
 
 * `WATCHDOG_PARITY_DIR`: a folder with both `.onnx` files, `photos/` and `ref.json` (what the
   PC version found: `{"watchdog-v0": {"a.jpg": [["tiger", 0.83, x1, y1, x2, y2]]}, "yolo11n": {}}`).
-* `WATCHDOG_SERVER_TEST`: `url|key|siteId` of a running test server. Leave `siteId` empty for
-  the alert server. It raises an alert there, so never use a live one.
+* `WATCHDOG_SERVER_TEST`: the link of a fresh code from a running test server (`ownerapp`),
+  `http://127.0.0.1:8080/link?code=12345678`. It raises an alert there, so never use a live one.
+* `WATCHDOG_RTSP_TEST`: `rtsp://...|file.h264` saves 60 pictures of a camera to the file.
+* `WATCHDOG_FIND_TEST`: `user|password` of a recorder on port 554 of this computer.
 
 ## Good to know
 
 * **Recorder password:** checked once before each connection. A refused password is never
   tried again until it is changed, because recorders lock the account.
-* **Every phone needs its own site ID and key,** or a silent phone hides behind a working one.
-* **Azure hub:** heartbeats go out when the hour strikes, so many phones wake the free hub only
-  once an hour.
+* **Finding cameras:** asks the way the makers' own tools do (CP PLUS and Dahua, Hikvision,
+  ONVIF) and looks which addresses offer video on port 554. It never logs in by itself.
+* **Linking:** the owner's app shows a code. Each phone gets its own key. The recorder's address
+  and password never leave the phone.
+* **Free server:** heartbeats go out when the hour strikes, so many phones wake it only once an
+  hour. A camera turned off in the owner's app is still watched, and the server drops its alerts,
+  because the phone hears of a change up to an hour later.
+* **Own video reader:** ExoPlayer builds addresses that CP PLUS and Dahua recorders refuse.
+* **No usage data:** ONNX Runtime's reporting to its maker is taken out of the app.
 * **Many cameras:** with 3 or more, the recorder's light stream is used. The app shows how
   often each camera is checked. "Start the 10-camera test" measures the worst case.
 * **After a phone restart** Android does not let an app use the phone's own camera until someone
-  opens it. The app says so and tells the server. CCTV cameras carry on by themselves.
+  opens it. The app says so and tells the owner. CCTV cameras carry on by themselves.
 * **Limits:** no video clips (the recorder has them), no zones yet, no "camera was turned" check.
 
 The photo in the self-test is by にほ, CC BY 2.0,

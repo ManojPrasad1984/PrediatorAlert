@@ -1,0 +1,454 @@
+'use strict'
+{
+// ------------------------------------------------------------ small tools
+const $ = (s, el = document) => el.querySelector(s)
+const ESC = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }
+class Html { constructor(s) { this.s = s } toString() { return this.s } }
+const raw = s => new Html(s)
+const flat = v => v == null || v === false ? '' : Array.isArray(v) ? v.map(flat).join('') : v instanceof Html ? v.s : String(v).replace(/[&<>"']/g, c => ESC[c])
+/** Everything put into a page goes through here, so names and texts can never become markup. */
+const h = (parts, ...vals) => raw(parts.reduce((out, p, i) => out + flat(vals[i - 1]) + p))
+
+const ICONS = {
+  home: '<path d="M4 11 12 4l8 7v8a1 1 0 0 1-1 1h-4v-6H9v6H5a1 1 0 0 1-1-1z"/>',
+  bell: '<path d="M6 16V11a6 6 0 0 1 12 0v5l1.5 2h-15zM10 21h4"/>',
+  cam: '<path d="m3 8 13-4 2 6-13 4zM9 13l-1 4H4M4 14v6M18 10l3-1"/>',
+  people: '<circle cx="9" cy="8" r="3.5"/><path d="M2.5 20c.4-4 3-6 6.500-6s6.100 2 6.500 6M16 5a3.500 3.500 0 0 1 0 6.500M18 14.500c2 .8 3.200 2.700 3.500 5.500"/>',
+  plan: '<rect x="3" y="6" width="18" height="13" rx="2"/><path d="M3 10.500h18M7 15h4"/>',
+  gear: '<path d="M4 7h9M17 7h3M4 17h3M11 17h9"/><circle cx="15" cy="7" r="2"/><circle cx="9" cy="17" r="2"/>',
+  check: '<path d="m5 12.500 4.500 4.500L19 7.500"/>', x: '<path d="M6 6l12 12M18 6 6 18"/>',
+  phone: '<rect x="7" y="3" width="10" height="18" rx="2.500"/><path d="M11 18h2"/>', msg: '<path d="M4 5h16v11H10l-5 4v-4H4z"/>',
+}
+const icon = n => raw(`<svg class="i" viewBox="0 0 24 24" aria-hidden="true">${ICONS[n]}</svg>`)
+
+const cap = s => { s = s.replaceAll('_', ' '); return s.charAt(0).toUpperCase() + s.slice(1) }
+const n1 = (n, one, many = one + 's') => `${n} ${n === 1 ? one : many}`
+const rupees = n => '₹' + n.toLocaleString('en-IN')
+const clock = (t, tz) => new Date(t * 1000).toLocaleTimeString('en-IN', { hour: 'numeric', minute: '2-digit', timeZone: tz })
+const dayOf = (t, tz) => {
+  const f = x => new Date(x * 1000).toLocaleDateString('en-IN', { weekday: 'long', day: 'numeric', month: 'long', timeZone: tz })
+  const d = f(t), now = Date.now() / 1000
+  return d === f(now) ? 'Today' : d === f(now - 86400) ? 'Yesterday' : d
+}
+const ago = t => {
+  const m = Math.max(0, Math.round((S.now - t) / 60))
+  return m < 1 ? 'just now' : m < 60 ? `${m} min ago` : m < 1440 ? n1(Math.round(m / 60), 'hour') + ' ago' : n1(Math.round(m / 1440), 'day') + ' ago'
+}
+const hhmm = m => `${String(m / 60 | 0).padStart(2, '0')}:${String(m % 60).padStart(2, '0')}`
+const mins = s => { const [a, b] = s.split(':'); return a * 60 + +b }
+const said = m => new Date(2020, 0, 1, 0, m).toLocaleTimeString('en-IN', { hour: 'numeric', minute: '2-digit' })
+const store = { get(k) { try { return localStorage.getItem(k) } catch { return null } }, set(k, v) { try { localStorage.setItem(k, v) } catch {} } }
+
+let toastTimer
+const toast = text => { const t = $('#toast'); t.textContent = text; t.classList.add('on'); clearTimeout(toastTimer); toastTimer = setTimeout(() => t.classList.remove('on'), 4200) }
+
+// ------------------------------------------------------------ the server
+const server = {
+  async call(method, path, body) {
+    let r
+    try {
+      r = await fetch('/api' + path, { method, headers: { 'X-WatchDog': '1', ...(body ? { 'Content-Type': 'application/json' } : {}) }, body: body && JSON.stringify(body) })
+    } catch { throw Object.assign(new Error('No connection. Check the internet and try again.'), { status: 0 }) }
+    const data = await r.json().catch(() => ({}))
+    if (!r.ok) throw Object.assign(new Error(data.detail || 'That did not work. Please try again.'), { status: r.status })
+    return data
+  },
+  photo: (alert, n) => `/api/alerts/${alert.id}/photo/${n}`,
+  still: (site, cam) => `/api/sites/${site.id}/cameras/${cam.id}/photo?v=${Math.round(cam.photo_at)}`,
+}
+const api = window.DEMO || server
+const get = p => api.call('GET', p), post = (p, b) => api.call('POST', p, b)
+
+let C, S, siteId = store.get('site'), filter = 'all', older = [], noMore = false, seenAlarms = new Set(), installer = null, pushOn = false
+const site = () => S.sites.find(s => s.id === siteId) || S.sites[0]
+const plan = () => C.plans.find(p => p.id === S.account.plan) || C.plans[0]
+const route = () => location.hash.slice(1) || 'home'
+const NAMES = { call: 'Phone call', whatsapp: 'WhatsApp', sms: 'SMS', email: 'Email' }
+const allAlerts = () => { const have = new Set(S.alerts.map(a => a.id)); return [...S.alerts, ...older.filter(a => !have.has(a.id))] }
+
+async function refresh() {
+  const next = await get('/state'), was = S && JSON.stringify({ ...S, now: 0 })
+  S = next
+  if (!site()) siteId = null
+  if (was !== JSON.stringify({ ...S, now: 0 })) draw()
+  ring()
+}
+
+// ------------------------------------------------------------ pages
+const NAV = [['home', 'Home', 'home'], ['alerts', 'Alerts', 'bell'], ['cameras', 'Cameras', 'cam'], ['people', 'People', 'people'], ['plan', 'Plan', 'plan', 1], ['settings', 'Settings', 'gear']]
+
+function draw() {
+  const page = route().startsWith('alert-') ? 'alerts' : NAV.some(n => n[0] === route()) ? route() : 'home'
+  const waiting = S.alerts.filter(a => a.status === 'open' && a.type === 'detection').length
+  document.title = `${waiting ? `(${waiting}) ` : ''}${NAV.find(n => n[0] === page)[1]} · ${C.product}`
+  const focus = document.activeElement?.dataset?.key, scroll = $('.wide-scroll')?.scrollLeft
+  $('#app').innerHTML = h`<div class="shell"><main id="main">${PAGES[page]()}</main>
+    <nav aria-label="Main"><div class="brand logo"><img src="${api.icon || '/icon.svg'}" alt="">${C.product}</div>
+    ${NAV.map(([id, name, ic, wide]) => h`<a href="#${id}" class="${wide ? 'wideonly' : id === 'settings' && page === 'plan' ? 'near' : ''}" ${id === page ? raw('aria-current="page"') : ''}>${icon(ic)}${name}${id === 'alerts' && waiting ? h`<span class="count" aria-label="${waiting} waiting">${waiting}</span>` : ''}</a>`)}
+    </nav></div>`
+  if (focus) $(`[data-key="${CSS.escape(focus)}"]`)?.focus({ preventScroll: true })
+  if (scroll) $('.wide-scroll').scrollLeft = scroll
+}
+
+const siteChips = () => S.sites.length > 1 && h`<div class="sites wide-scroll" role="group" aria-label="Site">${S.sites.map(s => h`<button class="chip" data-do="site" data-id="${s.id}" data-key="site-${s.id}" aria-pressed="${s.id === site().id}">${s.name}</button>`)}</div>`
+
+/** What a camera is doing, in the person's words. */
+function camState(c) {
+  if (!c.active) return ['idle', c.over_plan ? 'Off, over your plan' : 'Off']
+  if (!c.on) return ['idle', 'Off on the site phone']
+  if (!c.phone_online) return ['bad', 'Site phone is silent']
+  if (!c.online) return ['bad', 'No picture from camera']
+  return ['', c.start !== c.end ? `Alerts ${said(c.start)} to ${said(c.end)}` : 'Watching']
+}
+const shot = (s, c, btn = true) => {
+  const [dot, text] = camState(c), inner = h`${c.photo_at ? h`<img src="${api.still(s, c)}" alt="Latest still from ${c.label}" loading="lazy">` : h`<span class="none">${icon('cam')}${c.active ? 'No still photo yet' : ''}</span>`}
+    <span class="tag"><i class="dot ${dot}"></i>${c.label}<small>${text}</small></span>`
+  return btn ? h`<button class="shot ${c.active && c.on ? '' : 'off'}" data-do="camera" data-id="${c.id}" data-key="shot-${c.id}">${inner}</button>` : h`<div class="shot ${c.active && c.on ? '' : 'off'}">${inner}</div>`
+}
+
+function setup(s) {
+  const steps = [
+    ['Name your site', s, 'add-site', 'Name it', 'Your resort, house or truck yard.'],
+    ['Link the phone that stays at the site', s?.devices.length, 'link', 'Link it', 'Any spare Android phone on a charger, on the same Wi-Fi as the cameras.'],
+    ['Find your cameras', s?.cameras.length, null, '', 'Do this in the site app. They then appear here by themselves.'],
+    ['Say who is alerted', s?.contacts.length, 'person', 'Add a person', 'By call, WhatsApp or SMS, in the order you choose.'],
+    ['Send a test alert', S.alerts.some(a => a.test), 'test', 'Send test', 'See what you and your people will get.'],
+  ]
+  if (steps.every(x => x[1])) return ''
+  const next = steps.findIndex(x => !x[1])
+  return h`<ol class="steps">${steps.map(([title, ok, act, btn, why], i) => h`<li class="${ok ? 'done' : ''}"><span class="tick">${ok ? icon('check') : i + 1}</span><div><h3>${title}</h3>${ok ? '' : h`<p class="small soft">${why}</p>`}</div>${!ok && act && (s || !i) ? h`<button class="btn small ${i === next ? '' : 'quiet'}" data-do="${act}" data-key="step-${i}">${btn}</button>` : ''}</li>`)}</ol>`
+}
+
+const PAGES = {
+  home() {
+    const s = site()
+    if (!s) return h`<div class="band dark" style="min-height:100%"><h1>Welcome, ${S.account.name.split(' ')[0]}</h1><p class="soft" style="margin-top:10px">Five steps, about ten minutes. You can stop and carry on later.</p>${setup()}</div>`
+    const open = S.alerts.filter(a => a.status === 'open' && a.type === 'detection')
+    const silent = s.devices.filter(d => !d.online), on = s.cameras.filter(c => camState(c)[0] === ''), bad = s.cameras.filter(c => camState(c)[0] === 'bad')
+    const head = !s.devices.length ? 'Nobody is watching yet' : silent.length ? 'The site phone is silent' : !s.cameras.length ? 'Phone linked, no cameras yet'
+      : !on.length ? 'No camera is watching' : `${n1(on.length, 'camera')} ${on.length === 1 ? 'is' : 'are'} watching`
+    const under = silent.length ? `No word from ${silent[0].name} since ${ago(silent[0].last_seen)}. Check its charger and the site's internet. Alerts can't reach you until it is back.`
+      : bad.length ? `${bad.map(c => c.label).join(', ')}: no picture. Check the camera's power and cable.` : s.paused_until ? '' : open.length ? '' : s.devices.length ? `All quiet at ${s.name}.` : `Set up ${s.name} below.`
+    const recent = S.alerts.filter(a => a.site === s.id).slice(0, 5)
+    const last = s.devices.map(d => d.last_seen).sort((a, b) => b - a)[0]
+    return h`${open.map(a => h`<div class="band open"><div class="pic">${a.photos ? h`<img src="${api.photo(a, 0)}" alt="${cap(a.species)} on ${a.camera}">` : ''}<div>
+        <h1>${a.test ? 'Test: ' : ''}${cap(a.species)} at ${a.camera}</h1><p style="margin-top:10px">${a.site_name}, ${clock(a.ts, a.timezone)}, ${ago(a.ts)}.${a.repeats ? ` Seen ${n1(a.repeats, 'more time')} since.` : ''}</p>
+        <div class="row"><button class="btn" data-do="answer" data-id="${a.id}" data-as="confirmed" data-key="yes-${a.id}">I will handle this</button><button class="btn quiet" data-do="answer" data-id="${a.id}" data-as="false" data-key="no-${a.id}">False alarm</button></div>
+        <p style="margin-top:12px"><a href="#${a.id}">Who was told</a></p></div></div></div>`)}
+      <div class="band dark">${siteChips()}<div class="hero"><div><h1>${head}</h1>${under ? h`<p class="soft" style="margin-top:10px;max-width:56ch">${under}</p>` : ''}
+        ${s.paused_until ? h`<p class="note" style="margin-top:14px">Alerts are paused until ${clock(s.paused_until, s.timezone)}. Sightings are saved, but nobody is told. <button class="link" data-do="pause" data-min="0">End the pause</button></p>` : ''}</div>
+        <div class="row actions">${s.devices.length ? h`${s.paused_until ? '' : h`<button class="btn quiet" data-do="pause-sheet" data-key="pause">Pause alerts</button>`}<button class="btn quiet" data-do="test" data-key="test">Send test alert</button>` : ''}</div></div>
+        ${s.devices.length ? h`<p class="facts" style="margin-top:18px"><span>Last report <b>${ago(last)}</b></span>${s.devices.map(d => d.battery != null && h`<span>${d.name} <b>${d.battery}%${d.charging === false ? ', not charging' : d.charging ? ', charging' : ''}</b></span>`)}<span>Alarm on <b>${S.push_devices ? n1(S.push_devices, 'phone') : 'no phone yet'}</b></span></p>` : ''}
+        ${setup(s)}
+        ${s.cameras.length ? h`<div class="wall" style="--n:${s.cameras.length < 5 ? s.cameras.length : [5, 6, 9].includes(s.cameras.length) ? 3 : 4}">${s.cameras.map(c => shot(s, c))}</div>` : ''}</div>
+      <div class="band">${!S.push_devices && s.devices.length ? h`<div class="note row" style="margin-bottom:28px"><div style="flex:1 1 240px"><h3>Let this phone ring</h3><p class="small">The app alarm is free and comes first.</p></div><button class="btn small" data-do="push-on" data-key="push">Switch on alarms</button></div>` : ''}
+        <div class="title"><div><h2>Latest at ${s.name}</h2></div><a class="btn small quiet" href="#alerts">All alerts</a></div>
+        ${recent.length ? h`<ul class="list">${recent.map(row)}</ul>` : h`<div class="empty"><h3>Nothing seen yet</h3><p class="soft">Sightings show up here with a photo, the time and who was told.</p></div>`}</div>`
+  },
+
+  alerts() {
+    const kinds = { all: ['All', () => 1], open: ['Waiting', a => a.status === 'open' || a.status === 'unanswered'], confirmed: ['Real', a => a.status === 'confirmed'], false: ['False alarms', a => a.status === 'false'], health: ['Messages', a => a.type === 'health'] }
+    const rows = allAlerts().filter(kinds[filter][1]), days = Object.groupBy ? Object.groupBy(rows, a => dayOf(a.ts, a.timezone)) : rows.reduce((o, a) => ((o[dayOf(a.ts, a.timezone)] ??= []).push(a), o), {})
+    return h`<div class="band"><div class="title"><div><h1>Alerts</h1><p class="soft" style="margin-top:6px">Kept for ${C.retention} days. Your answers show us which alerts were wrong.</p></div></div>
+      <div class="filters wide-scroll" role="group" aria-label="Show">${Object.entries(kinds).map(([k, [name]]) => h`<button class="chip" data-do="filter" data-id="${k}" data-key="f-${k}" aria-pressed="${filter === k}">${name}</button>`)}</div>
+      ${Object.entries(days).map(([d, list]) => h`<h2 class="day">${d}</h2><ul class="list">${list.map(row)}</ul>`)}
+      ${rows.length ? '' : h`<div class="empty" style="margin-top:20px"><h3>${filter === 'all' ? 'No alerts yet' : 'Nothing here'}</h3><p class="soft">${filter === 'all' ? 'When a camera sees an animal or a person, it appears here.' : 'Choose another filter above.'}</p></div>`}
+      ${S.alerts.length >= 40 && !noMore ? h`<p style="margin-top:20px"><button class="btn quiet" data-do="more">Show older alerts</button></p>` : ''}</div>`
+  },
+
+  cameras() {
+    const s = site(), p = plan(), used = S.usage.cameras
+    if (!s) return needSite('Cameras')
+    return h`<div class="band">${siteChips()}<div class="title"><div><h1>Cameras</h1><p class="soft" style="margin-top:6px">Switch a camera off to stop its alerts at once. ${used} of ${p.cameras} active cameras used in ${p.name}.</p></div><button class="btn quiet" data-do="${s.devices.length ? 'how-camera' : 'link'}" data-key="addcam">${s.devices.length ? 'Add a camera' : 'Link the site phone'}</button></div>
+      ${s.cameras.length ? h`<div class="cams">${s.cameras.map(c => {
+        const kinds = c.animals && c.people ? 'Animals and people' : c.animals ? 'Animals only' : 'People only'
+        return h`<article class="cam">${shot(s, c)}<div class="head"><h3>${c.label}</h3><input type="checkbox" class="switch" role="switch" ${c.active ? raw('checked') : ''} data-change="active" data-id="${c.id}" data-key="sw-${c.id}" aria-label="Alerts from ${c.label}"></div>
+          <p class="small soft">${c.active ? `${kinds}, ${c.start === c.end ? 'all day' : `${said(c.start)} to ${said(c.end)}`}` : 'No alerts from this camera'}${c.muted ? `. ${n1(c.muted, 'sighting')} held back` : ''}</p>
+          <button class="link" data-do="camera" data-id="${c.id}" data-key="set-${c.id}">Change what it alerts for</button></article>`
+      })}</div>` : h`<div class="empty"><h3>No cameras yet</h3><p class="soft">${s.devices.length ? 'Add your recorder or cameras in the site app on the phone that stays at the site. They appear here by themselves.' : 'First link the phone that stays at the site. It finds the cameras on the site’s Wi-Fi.'}</p>${s.devices.length ? '' : h`<button class="btn" data-do="link">Link the site phone</button>`}</div>`}</div>`
+  },
+
+  people() {
+    const s = site()
+    if (!s) return needSite('People')
+    const steps = [...new Set(s.contacts.map(c => c.step))], test = Object.entries(C.live).filter(([, on]) => !on).map(([k]) => NAMES[k])
+    return h`<div class="band">${siteChips()}<div class="title"><div><h1>Who is alerted</h1><p class="soft" style="margin-top:6px">For ${s.name}. The first person to answer stops all further calls.</p></div><button class="btn" data-do="person" data-key="addperson">Add a person</button></div>
+      ${test.length ? h`<p class="note fire" style="margin-bottom:26px"><b>Test mode:</b> ${test.join(', ')} ${test.length === 1 ? 'is' : 'are'} not connected to a provider yet. The app shows what would be sent, but it does not reach anybody. App alarms on this phone do work.</p>` : ''}
+      <ol class="chain"><li><h3>App alarm</h3><p class="small soft">Free. Rings every phone where you switched it on, at once.</p><div class="person"><div>${S.push_devices ? `On for ${n1(S.push_devices, 'phone')}` : 'Not switched on yet'}</div><button class="btn small quiet" data-do="${pushOn ? 'push-off' : 'push-on'}" data-key="push">${pushOn ? 'Switch off here' : 'Switch on here'}</button></div></li>
+      ${steps.map((n, i) => h`<li><h3>${i ? `If nobody answers in ${C.confirm} seconds` : 'First calls and messages'}</h3>${i ? '' : h`<p class="small soft">For a tiger, leopard, bear or elephant at once. For anything else ${C.app_first} seconds after the app alarm.</p>`}
+        ${s.contacts.filter(c => c.step === n).map(c => h`<div class="person"><div><b>${c.name}</b><br><span class="small soft">${[c.phone, c.email].filter(Boolean).join(', ')}</span></div><span class="small">${c.channels.map(x => NAMES[x]).join(', ')}</span><button class="btn small quiet" data-do="person" data-id="${c.id}" data-key="p-${c.id}" aria-label="Edit ${c.name}">Edit</button></div>`)}</li>`)}
+      ${steps.length ? h`<li><h3>Then once more from the top</h3><p class="small soft">After two rounds the alert is marked as not answered.</p></li>` : h`<li><h3>Nobody else yet</h3><p class="small soft">Add yourself first, then a guard or a manager.</p></li>`}</ol></div>`
+  },
+
+  plan() {
+    const p = plan(), bar = (n, max) => h`<div class="bar"><i class="${n >= max ? 'full' : ''}" style="width:${Math.min(100, n / max * 100)}%"></i></div>`
+    return h`<div class="band"><div class="title"><div><h1>${S.account.trial ? `You are trying ${p.name}` : `You are on ${p.name}`}</h1><p class="soft" style="margin-top:6px">Every plan has the free app alarm, camera switches and a warning when the site phone goes silent.</p></div></div>
+      <div class="use"><div><b>${S.usage.cameras} of ${p.cameras}</b> active cameras${bar(S.usage.cameras, p.cameras)}</div><div><b>${S.usage.alerts} of ${p.alerts}</b> full alerts this month${bar(S.usage.alerts, p.alerts)}</div></div>
+      <p class="note fire" style="margin-bottom:22px"><b>Test mode:</b> payment is not connected yet. You can change plans freely and nothing is charged. Prices are proposals, before GST.</p>
+      <div class="plans">${C.plans.map(x => { const mine = x.id === S.account.plan && !S.account.trial; return h`<section class="plan ${mine ? 'mine' : ''}" style="margin:0"><h2>${x.name}</h2><p class="price">${rupees(x.price)}<small> a month</small></p>
+        <ul><li>${n1(x.cameras, 'active camera')}</li><li>${n1(x.alerts, 'full alert')} a month</li><li class="soft">${x.for}</li></ul>${mine ? h`<p><b>Your plan</b></p>` : h`<button class="btn wide" data-do="plan-sheet" data-id="${x.id}" data-key="plan-${x.id}">Choose ${x.name}</button>`}</section>` })}</div>
+      <p class="small soft" style="margin-top:18px;max-width:64ch">A full alert is one call, one WhatsApp and one SMS to one person. We never hold back an alert because the month's number is used up.</p></div>`
+  },
+
+  settings() {
+    const s = site(), ios = /iPhone|iPad/.test(navigator.userAgent) && !matchMedia('(display-mode: standalone)').matches
+    const line = (title, text, ...btns) => h`<div><div><h3>${title}</h3>${text ? h`<p class="small soft">${text}</p>` : ''}</div><div class="row">${btns}</div></div>`
+    const b = (act, text, id = '') => h`<button class="btn small quiet" data-do="${act}" data-id="${id}" data-key="${act}${id}">${text}</button>`
+    return h`<div class="band">${siteChips()}<div class="title"><div><h1>Settings</h1></div></div>
+      <section class="set"><h2>This phone</h2>
+        ${line('Alarm', pushOn ? 'This phone rings, also when the app is closed.' : ios ? 'On iPhone, first add this app to the Home Screen: tap Share, then Add to Home Screen.' : 'Off. This phone rings only while the app is open.', b(pushOn ? 'push-off' : 'push-on', pushOn ? 'Switch off' : 'Switch on'))}
+        ${line('Alarm sound', 'Hear how loud it is.', b('sound', 'Play it'))}
+        ${installer ? line('Install the app', 'Puts it on your home screen.', b('install', 'Install')) : ''}</section>
+      ${s ? h`<section class="set"><h2>${s.name}</h2>
+        ${s.devices.map(d => line(d.name, `${d.online ? 'Site phone, working' : 'Site phone, silent'}. Last report ${ago(d.last_seen)}.${d.battery != null ? ` Battery ${d.battery}%.` : ''}${d.temp_c ? ` ${Math.round(d.temp_c)} °C.` : ''}`, b('unlink', 'Unlink', d.id)))}
+        ${line(s.devices.length ? 'Another site phone' : 'Site phone', s.devices.length ? 'One phone can watch about ten cameras. Add a second for more.' : 'The phone that stays at the site and watches the cameras.', b('link', 'Link a phone'))}
+        ${line('Name of the site', s.name, b('rename-site', 'Rename'))}
+        ${line('Remove this site', 'Deletes its cameras, people and alerts.', b('delete-site', 'Remove'))}</section>` : ''}
+      <section class="set"><h2>Account</h2>
+        ${line('Plan', `${plan().name}${S.account.trial ? ', trial' : ''}`, h`<a class="btn small quiet" href="#plan">See plans</a>`)}
+        ${line('Another site', 'A second resort, house or truck.', b('add-site', 'Add a site'))}
+        ${line(S.account.name, S.account.email, b('rename-me', 'Change name'), b('password', 'Change password'))}
+        ${line('Sign out', 'This phone stops ringing until you sign in again.', b('logout', 'Sign out'))}
+        ${line('Delete account', 'Removes everything we store about you, at once.', b('delete-me', 'Delete'))}</section></div>`
+  },
+}
+const needSite = title => h`<div class="band"><h1>${title}</h1><div class="empty" style="margin-top:22px"><h3>Name your site first</h3><p class="soft">Your resort, house or truck yard.</p><button class="btn" data-do="add-site">Name it</button></div></div>`
+
+const STATUS = { open: ['Waiting', 'fire'], unanswered: ['Nobody answered', 'fire'], confirmed: ['Real', 'good'], false: ['False alarm', ''], paused: ['During a pause', ''], info: ['Message', ''] }
+const badge = a => { const [t, c] = a.late && a.status === 'info' ? ['Arrived late', 'fire'] : STATUS[a.status]; return h`<span class="badge ${c}">${t}</span>` }
+const row = a => h`<li><a class="item" href="#${a.id}" data-key="r-${a.id}">${a.photos ? h`<img class="thumb" src="${api.photo(a, 0)}" alt="" loading="lazy">` : h`<span class="thumb">${icon(a.type === 'health' ? 'msg' : 'cam')}</span>`}
+  <div><h3>${a.type === 'health' ? a.text : `${a.test ? 'Test: ' : ''}${cap(a.species)}`}</h3><p class="small soft"><time>${dayOf(a.ts, a.timezone) === 'Today' ? '' : `${dayOf(a.ts, a.timezone)}, `}${clock(a.ts, a.timezone)}</time>, ${a.type === 'health' ? a.site_name : a.camera}</p></div>${a.type === 'health' ? '' : badge(a)}</a></li>`
+
+// ------------------------------------------------------------ dialogs
+let onSheetClose = null
+function sheet(title, body, onClose) {
+  const d = $('#sheet')
+  onSheetClose = onClose || null
+  d.innerHTML = h`<div class="sheet"><header><h2 id="sheet-title">${title}</h2><button class="x" data-do="close" aria-label="Close">${icon('x')}</button></header>${body}</div>`
+  if (!d.open) d.showModal()
+  d.scrollTop = 0
+}
+const closeSheet = () => { if ($('#sheet').open) $('#sheet').close() }
+$('#sheet').addEventListener('close', () => { const f = onSheetClose; onSheetClose = null; $('#sheet').innerHTML = ''; f?.(); if (route().startsWith('alert-')) history.replaceState(null, '', '#alerts') })
+
+const field = (name, label, attrs = '', hint = '') => h`<label class="f" for="f-${name}">${label}${hint ? h`<small>${hint}</small>` : ''}<input id="f-${name}" name="${name}" ${raw(attrs)}></label>`
+const forms = {}
+/** A form in a dialog. `send` gets the values; what it returns is shown as the message after closing. */
+function ask(title, fields, button, send, opts = {}) {
+  forms.sheet = send
+  sheet(title, h`<form data-form="sheet">${fields}<p class="err" role="alert"></p><button class="btn wide ${opts.fire ? 'fire' : ''}">${button}</button></form>${opts.after || ''}`)
+}
+const val = s => flat(s) // for use inside attribute strings
+
+async function openAlert(id) {
+  let a
+  try { a = allAlerts().find(x => x.id === id) || await get('/alerts/' + id) } catch (e) { toast(e.message); return history.replaceState(null, '', '#alerts') }
+  if (a.type === 'health') return sheet(`Message from ${a.site_name}`, h`<p>${a.text}</p><p class="soft">${dayOf(a.ts, a.timezone)}, ${clock(a.ts, a.timezone)}</p>`)
+  const res = m => ({ test: 'Test mode, not sent', sent: 'Sent', failed: 'Could not be sent', cancelled: 'Not needed', queued: 'Waiting', sending: 'Sending' })[m.status]
+  sheet(`${a.test ? 'Test: ' : ''}${cap(a.species)} at ${a.camera}`, h`
+    ${a.photos ? h`<div class="pics">${Array.from({ length: a.photos }, (_, i) => h`<img class="big" src="${api.photo(a, i)}" alt="Photo ${i + 1} of ${a.photos}">`)}</div>` : ''}
+    <p>${a.site_name}, ${dayOf(a.ts, a.timezone)}, ${clock(a.ts, a.timezone)}${a.confidence ? `. The detector is ${Math.round(a.confidence * 100)}% sure` : ''}.${a.repeats ? ` Seen ${n1(a.repeats, 'more time')} shortly after.` : ''}</p>
+    <div class="row">${badge(a)}${a.closed_by ? h`<span class="small soft">by ${a.closed_by}, ${clock(a.closed_at, a.timezone)}</span>` : ''}</div>
+    <div class="row">${a.status !== 'confirmed' ? h`<button class="btn ${a.status === 'open' ? 'fire' : ''}" data-do="answer" data-id="${a.id}" data-as="confirmed">${a.status === 'open' ? 'I will handle this' : 'It was real'}</button>` : ''}${a.status !== 'false' ? h`<button class="btn quiet" data-do="answer" data-id="${a.id}" data-as="false">False alarm</button>` : ''}</div>
+    <div><h3 style="margin:6px 0">Who was told</h3>${a.push ? h`<p class="small soft" style="margin-bottom:8px">App alarm to ${n1(a.push, 'phone')}</p>` : ''}
+    ${a.messages.length ? h`<ul class="told">${a.messages.map(m => h`<li><span>${m.name}, ${NAMES[m.channel]}${m.round > 1 ? ', second round' : ''}${m.error && m.status === 'failed' ? h`<br><small class="soft">${m.error}</small>` : ''}</span><span class="small ${m.status === 'failed' ? 'err' : 'soft'}" style="text-align:right">${res(m)}${m.status === 'sent' ? ` ${clock(m.at, a.timezone)}` : ''}</span></li>`)}</ul>` : h`<p class="soft">${a.status === 'paused' ? 'Nobody, because alerts were paused.' : 'No calls or messages.'}</p>`}</div>`)
+}
+
+function cameraSheet(id) {
+  const s = site(), c = s.cameras.find(x => x.id === id)
+  if (!c) return
+  const some = c.start !== c.end
+  ask(c.label, h`<div style="border-radius:14px;overflow:hidden">${shot(s, c, false)}</div>
+    ${field('label', 'Name', `required maxlength="100" value="${val(c.label)}"`, c.label === c.name ? 'Such as Main gate. Your people see it in every alert.' : `On the site phone: ${c.name}`)}
+    <fieldset><legend>Alert for</legend><div class="picks"><label><input type="checkbox" name="kinds" value="animals" ${c.animals ? raw('checked') : ''}>Animals</label><label><input type="checkbox" name="kinds" value="people" ${c.people ? raw('checked') : ''}>People</label></div><small>The site phone must watch for them too.</small></fieldset>
+    <fieldset><legend>When</legend><div class="picks"><label><input type="radio" name="when" value="all" ${some ? '' : raw('checked')}>All day</label><label><input type="radio" name="when" value="some" ${some ? raw('checked') : ''}>Only some hours</label></div>
+    <div class="pair" id="hours" ${some ? '' : raw('hidden')} style="margin-top:6px">${field('start', 'From', `type="time" value="${hhmm(some ? c.start : 1140)}"`)}${field('end', 'Until', `type="time" value="${hhmm(some ? c.end : 360)}"`)}</div></fieldset>`,
+  'Save', v => {
+    const kinds = v.all('kinds'), all = v.when === 'all'
+    if (!all && (!v.start || !v.end || v.start === v.end)) throw new Error('Choose two different times.')
+    return api.call('PATCH', `/sites/${s.id}/cameras/${c.id}`, { label: v.label, animals: kinds.includes('animals'), people: kinds.includes('people'), start: all ? 0 : mins(v.start), end: all ? 0 : mins(v.end) })
+  }, { after: h`<button class="link" data-do="remove-camera" data-id="${c.id}">Remove from this list</button>` })
+}
+
+const ACTIONS = {
+  close: closeSheet,
+  site: d => { siteId = d.id; store.set('site', d.id); draw() },
+  filter: d => { filter = d.id; draw() },
+  async more() { const last = allAlerts().at(-1), r = (await get('/alerts?before=' + last.ts)).alerts; older.push(...r); noMore = r.length < 40; draw() },
+  async answer(d) {
+    await post('/alerts/' + d.id, { answer: d.as })
+    const old = older.find(a => a.id === d.id); if (old) old.status = d.as
+    stopAlarm(); closeSheet(); await refresh()
+    toast(d.as === 'false' ? 'Marked as a false alarm. Nobody else is called.' : 'Thank you. Nobody else is called.')
+  },
+  'pause-sheet': () => sheet('Pause alerts', h`<p>For work on site, or a planned drive past the cameras. Sightings are still saved.</p>${C.pauses.map(m => h`<button class="btn quiet wide" data-do="pause" data-min="${m}">${m < 60 ? m + ' minutes' : m / 60 + ' hours'}</button>`)}`),
+  async pause(d) { await api.call('PATCH', '/sites/' + site().id, { pause: +d.min }); closeSheet(); await refresh(); toast(+d.min ? 'Alerts are paused.' : 'Alerts are on again.') },
+  async test() { const r = await post(`/sites/${site().id}/test-alert`); await refresh(); toast('Test alert sent.'); return r },
+  camera: d => cameraSheet(d.id),
+  'how-camera': () => sheet('Add a camera', h`<p>Cameras are added on the site phone, because only it is on the same Wi-Fi.</p><ol class="how"><li>Open the ${C.product} site app on that phone.</li><li>Add the recorder or the camera there.</li><li>It appears here by itself.</li></ol><p class="soft small">The recorder's password stays on that phone. We never ask for it here.</p>`),
+  'add-site': () => ask(S.sites.length ? 'Add a site' : 'Name your site', field('name', 'Name', 'required maxlength="100" placeholder="Moharli Resort" autocomplete="off"', 'Your people see it in every alert.'), 'Save', async v => { siteId = (await post('/sites', { name: v.name })).id; store.set('site', siteId) }),
+  'rename-site': () => ask('Rename the site', field('name', 'Name', `required maxlength="100" value="${val(site().name)}"`), 'Save', v => api.call('PATCH', '/sites/' + site().id, { name: v.name })),
+  'delete-site': () => ask(`Remove ${site().name}?`, h`<p>This deletes its cameras, people and saved alerts, and unlinks its phone. It cannot be undone.</p>`, 'Remove the site', () => api.call('DELETE', '/sites/' + site().id), { fire: 1 }),
+  unlink: d => ask('Unlink this phone?', h`<p>It stops reporting at once and its cameras go from your list. To use it again, link it with a new code.</p>`, 'Unlink', () => api.call('DELETE', `/sites/${site().id}/devices/${d.id}`), { fire: 1 }),
+  async link() {
+    const s = site(), before = new Set(s.devices.map(d => d.id)), r = await post(`/sites/${s.id}/link-code`)
+    const app = C.site_app_url ? h`<a href="${C.site_app_url}" target="_blank" rel="noopener">Get the site app</a>` : `the ${C.product} site app`
+    const timer = setInterval(async () => {
+      try { await refresh() } catch { return }
+      const now = S.sites.find(x => x.id === s.id)?.devices.find(d => !before.has(d.id))
+      if (now) { clearInterval(timer); sheet('Phone linked', h`<p class="note good"><b>${now.name}</b> now belongs to ${s.name}.</p><p>Next, add the recorder or cameras on that phone. They appear here by themselves.</p><button class="btn wide" data-do="close">Done</button>`) }
+    }, 4000)
+    sheet('Link the site phone', h`<ol class="how"><li>On the phone that stays at the site, open ${app}.</li><li>Tap <b>Link this phone</b>.</li><li>Scan this picture or type the code.</li></ol>
+      <div class="row" style="gap:20px"><img class="qr" src="${r.qr}" alt="QR code with the link code"><div><p class="code">${r.code.slice(0, 4)}<br>${r.code.slice(4)}</p><p class="small soft">Works once, for ${r.seconds / 60} minutes</p></div></div>
+      <p class="note">Waiting for the phone. This changes by itself.</p>`, () => clearInterval(timer))
+  },
+  person(d) {
+    const s = site(), c = s.contacts.find(x => x.id === d.id), last = Math.max(0, ...s.contacts.map(x => x.step))
+    const v = c || { name: s.contacts.length ? '' : S.account.name, phone: '', email: '', step: Math.min(5, last + 1), channels: ['call', 'whatsapp', 'sms'] }
+    const order = ['First', 'Second', 'Third', 'Fourth', 'Fifth']
+    ask(c ? c.name : 'Add a person', h`${field('name', 'Name', `required maxlength="100" autocomplete="name" value="${val(v.name)}"`)}${field('phone', 'Mobile number', `type="tel" inputmode="tel" autocomplete="tel" placeholder="98765 43210" value="${val(v.phone)}"`)}
+      <fieldset><legend>Reach them by</legend><div class="picks">${Object.entries(NAMES).map(([k, name]) => h`<label><input type="checkbox" name="channels" value="${k}" ${v.channels.includes(k) ? raw('checked') : ''}>${name}</label>`)}</div></fieldset>
+      ${field('email', 'Email', `type="email" autocomplete="email" value="${val(v.email)}"`, 'Only needed for email alerts.')}
+      <label class="f" for="f-step">When<select id="f-step" name="step">${order.slice(0, Math.min(5, Math.max(last + 1, v.step))).map((o, i) => h`<option value="${i + 1}" ${v.step === i + 1 ? raw('selected') : ''}>${o}${s.contacts.some(x => x.step === i + 1 && x !== c) ? `, together with ${s.contacts.filter(x => x.step === i + 1 && x !== c).map(x => x.name).join(', ')}` : ''}</option>`)}</select></label>`,
+    'Save', x => api.call(c ? 'PUT' : 'POST', `/sites/${s.id}/contacts${c ? '/' + c.id : ''}`, { name: x.name, phone: x.phone, email: x.email, step: +x.step, channels: x.all('channels') }),
+    { after: c && h`<button class="link" data-do="remove-person" data-id="${c.id}">Remove ${c.name}</button>` })
+  },
+  async 'remove-person'(d) { await api.call('DELETE', `/sites/${site().id}/contacts/${d.id}`); closeSheet(); await refresh(); toast('Removed.') },
+  'remove-camera': async d => { await api.call('DELETE', `/sites/${site().id}/cameras/${d.id}`); closeSheet(); await refresh(); toast('Removed. It comes back if the site phone still watches it.') },
+  'plan-sheet'(d) {
+    const p = C.plans.find(x => x.id === d.id)
+    ask(`Choose ${p.name}`, h`<p class="price">${rupees(p.price)}<small> a month, before GST</small></p><p>${n1(p.cameras, 'active camera')} and ${n1(p.alerts, 'full alert')} a month. It starts at once.</p><p class="note fire"><b>Test mode:</b> no payment is taken. This is where UPI or card payment will be.</p>`, 'Start without payment', () => post('/plan', { plan: p.id }))
+  },
+  'rename-me': () => ask('Your name', field('name', 'Name', `required maxlength="100" value="${val(S.account.name)}"`, 'Shown when you answer an alert.'), 'Save', v => api.call('PATCH', '/me', { name: v.name })),
+  password: () => ask('Change password', h`${field('old', 'Present password', 'type="password" required autocomplete="current-password"')}${field('new', 'New password', 'type="password" required minlength="10" autocomplete="new-password"', 'At least 10 characters.')}`, 'Change it', v => post('/password', { old: v.old, new: v.new })),
+  async logout() { await pushOff(true); await post('/logout'); S = null; door() },
+  'delete-me': () => ask('Delete your account?', h`<p>All sites, cameras, people and alerts are deleted, and the site phones stop reporting. It cannot be undone.</p>${field('password', 'Your password', 'type="password" required autocomplete="current-password"')}`, 'Delete everything', async v => { await post('/delete-account', { password: v.password }); S = null; door() }, { fire: 1 }),
+  sound: () => { siren(); setTimeout(quiet, 2500) },
+  async install() { installer.prompt(); await installer.userChoice; installer = null; draw() },
+  'push-on': pushStart,
+  'push-off': async () => { await pushOff(); await refresh(); draw(); toast('This phone no longer rings.') },
+  'stop-alarm': () => stopAlarm(),
+  mode: d => door(d.id),
+  reload: () => location.reload(),
+}
+
+// ------------------------------------------------------------ alarms
+let audio, osc
+function siren() {
+  try {
+    audio ??= new (window.AudioContext || window.webkitAudioContext)()
+    audio.resume(); quiet()
+    osc = audio.createOscillator(); const g = audio.createGain(), t = audio.currentTime
+    osc.type = 'square'; g.gain.value = .35
+    for (let i = 0; i < 120; i++) { osc.frequency.setValueAtTime(740, t + i); osc.frequency.linearRampToValueAtTime(1180, t + i + .5); osc.frequency.linearRampToValueAtTime(740, t + i + 1) }
+    osc.connect(g).connect(audio.destination); osc.start(); osc.stop(t + 120)
+  } catch {}
+}
+const quiet = () => { try { osc?.stop() } catch {} osc = null }
+const stopAlarm = () => { quiet(); navigator.vibrate?.(0); if ($('#alarm').open) $('#alarm').close() }
+
+/** A new open alert while the app is on screen fills the screen and rings. */
+function ring() {
+  const open = S.alerts.filter(a => a.status === 'open' && a.type === 'detection')
+  if ($('#alarm').open && !open.some(a => a.id === $('#alarm').dataset.id)) stopAlarm()
+  const a = open.find(x => !seenAlarms.has(x.id) && S.now - x.received < 600)
+  open.forEach(x => seenAlarms.add(x.id))
+  if (!a) return
+  const d = $('#alarm'); d.dataset.id = a.id
+  d.innerHTML = h`<div class="ring">${a.photos ? h`<img src="${api.photo(a, 0)}" alt="${cap(a.species)} on ${a.camera}">` : ''}<div><h1 id="alarm-title">${a.test ? 'Test: ' : ''}${cap(a.species)} at ${a.camera}</h1><p style="margin-top:8px">${a.site_name}, ${clock(a.ts, a.timezone)}</p></div>
+    <button class="btn" data-do="answer" data-id="${a.id}" data-as="confirmed">I will handle this</button><button class="btn quiet" data-do="answer" data-id="${a.id}" data-as="false">False alarm</button><button class="link" data-do="stop-alarm">Only stop the sound</button></div>`
+  if (!d.open) d.showModal()
+  siren(); navigator.vibrate?.([600, 200, 600, 200, 600, 200, 1200])
+}
+$('#alarm').addEventListener('close', quiet)
+
+const bytes = s => Uint8Array.from(atob(s.replaceAll('-', '+').replaceAll('_', '/')), c => c.charCodeAt(0))
+async function subscription() { const reg = await navigator.serviceWorker?.getRegistration(); return reg?.pushManager?.getSubscription() }
+async function pushStart() {
+  if (window.DEMO) { pushOn = true; S.push_devices = 1; draw(); return toast('In the real app this phone now rings, also when it is closed.') }
+  if (!('serviceWorker' in navigator) || !('PushManager' in window)) throw new Error(/iPhone|iPad/.test(navigator.userAgent) ? 'First add this app to the Home Screen: tap Share, then Add to Home Screen. Open it from there.' : 'This browser cannot ring when the app is closed. Use Chrome on Android.')
+  if (await Notification.requestPermission() !== 'granted') throw new Error('Notifications are blocked. Allow them for this site in the browser settings.')
+  const reg = await navigator.serviceWorker.ready
+  const sub = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: bytes(C.push_key) })
+  await post('/push', { endpoint: sub.endpoint }); pushOn = true; await refresh(); draw(); toast('This phone now rings for every alert.')
+}
+async function pushOff(silently) {
+  if (window.DEMO) { pushOn = false; S.push_devices = 0; return }
+  try { const sub = await subscription(); if (sub) { await post('/push/off', { endpoint: sub.endpoint }); await sub.unsubscribe() } } catch (e) { if (!silently) throw e }
+  pushOn = false
+}
+
+// ------------------------------------------------------------ signing in
+const SCENE = raw(`<svg viewBox="0 0 800 900" preserveAspectRatio="xMidYMax slice" aria-hidden="true"><defs><linearGradient id="sk" x2="0" y2="1"><stop offset="0" stop-color="#0c1d17"/><stop offset="1" stop-color="#2c5a48"/></linearGradient><linearGradient id="bm" x1="0" x2="1"><stop offset="0" stop-color="#d9efb8" stop-opacity=".55"/><stop offset="1" stop-color="#d9efb8" stop-opacity="0"/></linearGradient></defs>
+<rect width="800" height="900" fill="url(#sk)"/><g class="moon"><circle cx="640" cy="440" r="64" fill="#d9efb8"/><circle cx="618" cy="428" r="56" fill="#1c3d31"/></g>
+<path d="M0 640C120 560 210 600 330 560s230-60 470 10v330H0Z" fill="#1f4537"/><path d="M0 720c160-70 300-20 430-50s250-50 370-10v240H0Z" fill="#17352a"/>
+<path d="M176 560 800 640v190Z" fill="url(#bm)"/><path d="M120 900V540h12v360ZM96 528l74-20 14 40-74 22Z" fill="#081410"/><circle cx="178" cy="529" r="6" fill="#e8501f"/>
+<g fill="#0a1712"><path d="M0 790c200-40 560-40 800 0v110H0Z"/><path d="M412 776c6-26 26-38 58-38h86c20 0 32-6 44-18l14-14c4-10 10-16 18-14l4 10 12-2 6 12 16 10c4 8-2 14-12 14l-18 2-20 26 4 52h-16l-8-42-30 12 2 30h-16l-6-34-74-8-12 42h-18l6-54c-10 6-18 22-22 44-4 18-16 26-30 24 16-10 14-34 12-54Z"/></g><circle cx="644" cy="712" r="3" fill="#d9efb8"/>
+<path d="M20 900c10-70 0-120-14-160 34 40 40 90 36 160ZM60 900c0-60 14-96 40-120-16 44-16 80-18 120ZM730 900c0-80 20-130 50-160-14 60-14 110-22 160ZM700 900c0-50-10-80-30-104 34 20 50 56 52 104Z" fill="#050d0a"/></svg>`)
+
+function door(mode = store.get('known') ? 'login' : 'signup', note = '') {
+  document.title = C.product
+  const mail = field('email', 'Email', 'type="email" required maxlength="200" autocomplete="username"')
+  const M = {
+    login: ['Sign in', h`${mail}${field('password', 'Password', 'type="password" required autocomplete="current-password"')}`, 'Sign in', v => post('/login', v)],
+    signup: ['Open an account', h`${field('name', 'Your name', 'required maxlength="100" autocomplete="name"')}${mail}${field('password', 'Password', 'type="password" required minlength="10" autocomplete="new-password"', 'At least 10 characters.')}${C.invite ? field('code', 'Invitation code', 'required maxlength="100" autocomplete="off"', 'You got it from us.') : ''}`, 'Start the free trial', v => post('/signup', v)],
+    reset: ['New password', h`${mail}${field('recovery', 'Recovery code', 'required maxlength="30" autocomplete="off" autocapitalize="characters" placeholder="ABCD-EFGH-JKLM-NPQR"', 'You saved it when you opened the account.')}${field('password', 'New password', 'type="password" required minlength="10" autocomplete="new-password"')}`, 'Set the new password', v => post('/reset', v)],
+  }[mode]
+  forms.door = async v => {
+    const r = await M[3](v)
+    store.set('known', 1); await start()
+    if (r.recovery) sheet('Save this recovery code', h`<p>It is the only way back in if you forget your password. Take a screenshot or write it down.</p><p class="recovery">${r.recovery}</p><p class="small soft">We show it only now.</p><button class="btn wide" data-do="close">I have saved it</button>`)
+  }
+  $('#app').innerHTML = h`<div class="door"><div class="scene">${SCENE}<p class="logo"><img src="${api.icon || '/icon.svg'}" alt="">${C.product}</p><div><h1>Know what is at your gate tonight</h1><p style="margin-top:10px;max-width:40ch">Your own cameras, watched all night. You are called when a leopard, a tiger or a stranger comes.</p></div></div>
+    <div class="form"><div><h2 style="font-size:30px">${M[0]}</h2>${note ? h`<p class="note">${note}</p>` : ''}<form data-form="door">${M[1]}<p class="err" role="alert"></p><button class="btn wide">${M[2]}</button></form>
+    <div class="row" style="gap:0 22px">${mode !== 'login' ? h`<button class="link" data-do="mode" data-id="login">I have an account</button>` : h`<button class="link" data-do="mode" data-id="signup">Open an account</button><button class="link" data-do="mode" data-id="reset">Forgot password</button>`}<a class="link" href="/demo">Look around first</a></div></div></div></div>`
+}
+
+// ------------------------------------------------------------ events
+const fail = e => { if (e.status === 401 && S) { S = null; stopAlarm(); closeSheet(); door('login', 'Please sign in again.') } else toast(e.message) }
+document.addEventListener('click', async e => {
+  const b = e.target.closest('[data-do]')
+  if (!b) { if (e.target === $('#sheet')) closeSheet(); return }
+  if (b.disabled) return
+  b.disabled = true
+  try { await ACTIONS[b.dataset.do](b.dataset) } catch (err) { fail(err) } finally { b.disabled = false }
+})
+document.addEventListener('change', async e => {
+  if (e.target.name === 'when') { $('#hours').hidden = e.target.value === 'all'; return }
+  const el = e.target.closest('[data-change=active]')
+  if (!el) return
+  const c = site().cameras.find(x => x.id === el.dataset.id)
+  try {
+    await api.call('PATCH', `/sites/${site().id}/cameras/${c.id}`, { active: el.checked }); await refresh()
+    toast(el.checked ? `${c.label} is on again.` : `${c.label} is off. Nobody is told what it sees.`)
+  } catch (err) { el.checked = !el.checked; fail(err) }
+})
+document.addEventListener('submit', async e => {
+  e.preventDefault()
+  const f = e.target, err = $('.err', f), btn = $('button:not([type])', f), data = new FormData(f), v = Object.fromEntries(data)
+  Object.defineProperty(v, 'all', { value: k => data.getAll(k) })
+  err.textContent = ''; btn.disabled = true
+  try {
+    const kind = f.dataset.form
+    await forms[kind](v)
+    if (kind === 'sheet') { closeSheet(); if (S) { await refresh(); toast('Saved.') } }
+  } catch (x) { x.status === 401 && S ? fail(x) : err.textContent = x.message } finally { btn.disabled = false }
+})
+addEventListener('hashchange', () => { if (!S) return; const r = route(); if (r.startsWith('alert-')) { if (!$('main')) draw(); openAlert(r) } else { closeSheet(); draw(); scrollTo(0, 0) } })
+addEventListener('beforeinstallprompt', e => { e.preventDefault(); installer = e })
+document.addEventListener('visibilitychange', () => { if (!document.hidden && S) refresh().catch(fail) })
+// Only while someone looks: the free server may sleep the rest of the time.
+setInterval(() => { if (!document.hidden && S) refresh().catch(e => e.status && fail(e)) }, 15000)
+
+async function start() {
+  S = null
+  if (!window.DEMO && 'serviceWorker' in navigator) navigator.serviceWorker.register('/sw.js').catch(() => {})
+  pushOn = !window.DEMO && !!(await subscription().catch(() => null)) && Notification.permission === 'granted'
+  await refresh()
+  if (route().startsWith('alert-')) openAlert(route())
+}
+(async () => {
+  try { C = await get('/config') } catch (e) { $('#app').innerHTML = h`<p class="loading">${e.message} <button class="link" data-do="reload">Try again</button></p>`; return }
+  try { await start() } catch (e) { e.status === 401 ? door() : toast(e.message) }
+})()
+}

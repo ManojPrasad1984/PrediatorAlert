@@ -1,0 +1,525 @@
+"""HTTP: the owner app and its JSON calls (/api), what site phones send (/v1), and the page behind an alert link (/a)."""
+
+import html
+import json
+import re
+import time
+from collections import defaultdict, deque
+from contextlib import asynccontextmanager
+from datetime import datetime
+from pathlib import Path
+from typing import Annotated, Literal
+from zoneinfo import ZoneInfo
+
+import segno
+from fastapi import Depends, FastAPI, File, Form, Header, Request, Response, UploadFile
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse
+from pydantic import BaseModel, Field, ValidationError
+
+from ownerapp import __version__
+from ownerapp.service import PAUSES, SESSION_SECONDS, NotFound, Problem, Service, Worker, label
+from ownerapp.settings import Settings
+
+WEB = Path(__file__).parent / "web"
+COOKIE = "watchdog"
+MAX_PHOTO_BYTES = 2_000_000
+MAX_BODY = 3 * MAX_PHOTO_BYTES + 100_000
+TYPES = {".js": "text/javascript", ".css": "text/css", ".svg": "image/svg+xml", ".png": "image/png", ".jpg": "image/jpeg", ".woff2": "font/woff2", ".webmanifest": "application/manifest+json"}
+
+Short = Annotated[str, Field(max_length=100)]
+Text = Annotated[str, Field(max_length=200)]
+
+
+class Signup(BaseModel):
+    email: Text
+    password: Text
+    name: Short
+    code: Short = ""
+
+
+class Login(BaseModel):
+    email: Text
+    password: Text
+
+
+class Reset(BaseModel):
+    email: Text
+    recovery: Short
+    password: Text
+
+
+class Password(BaseModel):
+    old: Text
+    new: Text
+
+
+class Name(BaseModel):
+    name: Short
+
+
+class DeleteMe(BaseModel):
+    password: Text
+
+
+class SiteIn(BaseModel):
+    name: Short
+    timezone: Short = "Asia/Kolkata"
+
+
+class SiteEdit(BaseModel):
+    name: Short | None = None
+    pause: int | None = None
+
+
+class CameraEdit(BaseModel):
+    label: Short | None = None
+    active: bool | None = None
+    animals: bool | None = None
+    people: bool | None = None
+    start: int | None = Field(None, ge=0, lt=1440)
+    end: int | None = Field(None, ge=0, lt=1440)
+
+
+class Contact(BaseModel):
+    name: Short
+    phone: Annotated[str, Field(max_length=25)] = ""
+    email: Text = ""
+    step: int = Field(1, ge=1, le=5)
+    channels: list[Literal["call", "whatsapp", "sms", "email"]]
+
+
+class Answer(BaseModel):
+    answer: Literal["confirmed", "false"]
+
+
+class Plan(BaseModel):
+    plan: Short
+
+
+class Push(BaseModel):
+    endpoint: Annotated[str, Field(max_length=1000)]
+
+
+class Link(BaseModel):
+    code: Annotated[str, Field(max_length=20)]
+    device_name: Short = ""
+    app_version: Annotated[str, Field(max_length=40)] = ""
+
+
+class PhoneCamera(BaseModel):
+    id: Annotated[str, Field(max_length=40)] = ""
+    name: Annotated[str, Field(min_length=1, max_length=100)]
+    online: bool = True
+    on: bool = True
+
+
+class Heartbeat(BaseModel):
+    cameras_total: int = Field(0, ge=0, le=1000)
+    cameras_offline: list[Short] = Field([], max_length=64)
+    cameras: list[PhoneCamera] | None = Field(None, max_length=64)
+    battery: int | None = Field(None, ge=0, le=100)
+    charging: bool | None = None
+    temp_c: float | None = Field(None, ge=-50, le=150, allow_inf_nan=False)
+    app_version: Annotated[str, Field(max_length=40)] = ""
+
+
+class Report(BaseModel):
+    uid: str = Field(min_length=8, max_length=64)
+    kind: Literal["detection", "health"]
+    # Both by the phone's own clock, so a wrong clock on site does not matter.
+    ts: float = Field(allow_inf_nan=False)
+    sent_at: float = Field(allow_inf_nan=False)
+    camera: Short = ""
+    camera_id: Annotated[str, Field(max_length=40)] = ""
+    species: Annotated[str, Field(max_length=40, pattern=r"^[\w -]*$")] = ""
+    rule: Short = ""
+    confidence: float | None = Field(None, ge=0, le=1)
+    text: Annotated[str, Field(max_length=500)] = ""
+    test: bool = False
+
+
+HEADERS = {
+    "Referrer-Policy": "no-referrer",
+    "X-Content-Type-Options": "nosniff",
+    "Strict-Transport-Security": "max-age=31536000",
+    "Content-Security-Policy": "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; "
+    "connect-src 'self'; manifest-src 'self'; worker-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'",
+}
+
+
+class Limiter:
+    """At most `most` tries per address in `seconds`. In memory: enough for one server."""
+
+    def __init__(self):
+        self.hits: dict[tuple[str, str], deque] = defaultdict(deque)
+
+    def check(self, what: str, who: str, most: int, seconds: int) -> None:
+        now = time.time()
+        if len(self.hits) > 20_000:
+            self.hits.clear()
+        q = self.hits[(what, who)]
+        while q and q[0] < now - seconds:
+            q.popleft()
+        if len(q) >= most:
+            raise Problem("Too many tries. Please wait a few minutes.", 429)
+        q.append(now)
+
+
+def is_jpeg(data: bytes) -> bool:
+    return data.startswith(b"\xff\xd8\xff")
+
+
+def simple_page(title: str, body: str, status: int = 200) -> HTMLResponse:
+    return HTMLResponse(
+        '<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">'
+        f'<meta name="robots" content="noindex"><title>{html.escape(title)}</title><link rel="stylesheet" href="/app.css"></head>'
+        f'<body class="plain"><main class="slip">{body}</main></body></html>',
+        status,
+    )
+
+
+def create_app(cfg: Settings | None = None, service: Service | None = None, worker: bool = True) -> FastAPI:
+    svc = service or Service(cfg or Settings.from_env())
+    cfg = svc.cfg
+    limit = Limiter()
+    secure = cfg.public_url.startswith("https://")
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        w = Worker(svc) if worker else None
+        if w:
+            w.start()
+        yield
+        if w:
+            w.stop()
+            w.join(timeout=30)
+
+    app = FastAPI(title="Owner app", version=__version__, lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
+
+    def who(request: Request) -> str:
+        if cfg.behind_proxy and (chain := request.headers.get("x-forwarded-for")):
+            return chain.split(",")[-1].strip()
+        return request.client.host if request.client else "?"
+
+    @app.middleware("http")
+    async def guard(request: Request, call_next):
+        path, method = request.url.path, request.method
+        response = None
+        if method not in ("GET", "HEAD"):
+            size = request.headers.get("content-length", "0" if method == "DELETE" else "")
+            if not size.isdigit():
+                response = JSONResponse({"detail": "Content-Length needed"}, 411)
+            elif int(size) > (MAX_BODY if path.startswith("/v1/") else 20_000):
+                response = JSONResponse({"detail": "Too large"}, 413)
+            # Another website can not add this header, so it can not act in the owner's name.
+            elif path.startswith("/api/") and request.headers.get("x-watchdog") != "1":
+                response = JSONResponse({"detail": "Please reload the app."}, 403)
+        if response is None:
+            response = await call_next(request)
+        response.headers.update(HEADERS)
+        response.headers.setdefault("Cache-Control", "no-store")
+        return response
+
+    @app.exception_handler(Problem)
+    async def _problem(_request: Request, exc: Problem) -> JSONResponse:
+        return JSONResponse({"detail": str(exc)}, exc.status)
+
+    @app.exception_handler(RequestValidationError)
+    async def _invalid(_request: Request, exc: RequestValidationError) -> JSONResponse:
+        where = ".".join(str(x) for x in exc.errors()[0]["loc"][1:])
+        return JSONResponse({"detail": f"Something is missing or not valid{f' ({where})' if where else ''}."}, 422)
+
+    # ---------------------------------------------------------------- signing in
+    def user(request: Request) -> tuple[str, str]:
+        found = svc.session(request.cookies.get(COOKIE, ""))
+        if not found:
+            raise Problem("Please sign in.", 401)
+        return found
+
+    User = Annotated[tuple[str, str], Depends(user)]
+
+    def signed_in(token: str, body: dict | None = None) -> JSONResponse:
+        response = JSONResponse({"ok": True, **(body or {})})
+        response.set_cookie(COOKIE, token, max_age=SESSION_SECONDS, httponly=True, secure=secure, samesite="lax")
+        return response
+
+    @app.get("/healthz")
+    def healthz() -> dict:
+        return {"ok": True, "version": __version__}
+
+    @app.get("/api/config")
+    def config() -> dict:
+        return {
+            "product": cfg.product_name, "plans": cfg.plans, "invite": bool(cfg.signup_code), "pauses": PAUSES, "payments": "test", "site_app_url": cfg.site_app_url,
+            "live": {name: ch.live for name, ch in svc.channels.items()}, "push_key": svc.pusher.public,
+            "app_first": cfg.app_first_seconds, "confirm": cfg.confirm_seconds, "retention": cfg.retention_days,
+        }
+
+    @app.post("/api/signup")
+    def signup(request: Request, b: Signup) -> JSONResponse:
+        limit.check("signup", who(request), 10, 3600)
+        token, recovery = svc.signup(b.email, b.password, b.name, b.code)
+        return signed_in(token, {"recovery": recovery})
+
+    @app.post("/api/login")
+    def login(request: Request, b: Login) -> JSONResponse:
+        limit.check("login", who(request), 20, 600)
+        return signed_in(svc.login(b.email, b.password))
+
+    @app.post("/api/reset")
+    def reset(request: Request, b: Reset) -> JSONResponse:
+        limit.check("reset", who(request), 10, 3600)
+        token, recovery = svc.reset(b.email, b.recovery, b.password)
+        return signed_in(token, {"recovery": recovery})
+
+    @app.post("/api/logout")
+    def logout(u: User) -> JSONResponse:
+        svc.logout(*u)
+        response = JSONResponse({"ok": True})
+        response.delete_cookie(COOKIE)
+        return response
+
+    # ---------------------------------------------------------------- the owner
+    @app.get("/api/state")
+    def state(u: User) -> dict:
+        return svc.state(u[0])
+
+    @app.patch("/api/me")
+    def rename(u: User, b: Name) -> dict:
+        svc.rename(u[0], b.name)
+        return {"ok": True}
+
+    @app.post("/api/password")
+    def password(u: User, b: Password) -> dict:
+        svc.change_password(*u, b.old, b.new)
+        return {"ok": True}
+
+    @app.post("/api/delete-account")
+    def delete_me(request: Request, u: User, b: DeleteMe) -> JSONResponse:
+        limit.check("login", who(request), 20, 600)
+        svc.delete_account(u[0], b.password)
+        response = JSONResponse({"ok": True})
+        response.delete_cookie(COOKIE)
+        return response
+
+    @app.post("/api/plan")
+    def plan(u: User, b: Plan) -> dict:
+        svc.set_plan(u[0], b.plan)
+        return {"ok": True}
+
+    @app.post("/api/sites")
+    def add_site(u: User, b: SiteIn) -> dict:
+        return {"id": svc.add_site(u[0], b.name, b.timezone)}
+
+    @app.patch("/api/sites/{site}")
+    def edit_site(u: User, site: str, b: SiteEdit) -> dict:
+        svc.edit_site(u[0], site, b.name, b.pause)
+        return {"ok": True}
+
+    @app.delete("/api/sites/{site}")
+    def delete_site(u: User, site: str) -> dict:
+        svc.delete_site(u[0], site)
+        return {"ok": True}
+
+    @app.post("/api/sites/{site}/link-code")
+    def link_code(u: User, site: str) -> dict:
+        found = svc.link_code(u[0], site)
+        return {**found, "qr": segno.make(found["url"], error="m").svg_data_uri(scale=6, border=2, dark="#10231c", light="#fff")}
+
+    @app.post("/api/sites/{site}/test-alert")
+    def test_alert(request: Request, u: User, site: str) -> dict:
+        limit.check("test", u[0], 10, 3600)
+        return {"id": svc.test_alert(u[0], site)}
+
+    @app.delete("/api/sites/{site}/devices/{device}")
+    def remove_device(u: User, site: str, device: str) -> dict:
+        svc.remove_device(u[0], site, device)
+        return {"ok": True}
+
+    @app.patch("/api/sites/{site}/cameras/{camera}")
+    def edit_camera(u: User, site: str, camera: str, b: CameraEdit) -> dict:
+        svc.edit_camera(u[0], site, camera, b.model_dump(exclude_none=True))
+        return {"ok": True}
+
+    @app.delete("/api/sites/{site}/cameras/{camera}")
+    def remove_camera(u: User, site: str, camera: str) -> dict:
+        svc.remove_camera(u[0], site, camera)
+        return {"ok": True}
+
+    @app.get("/api/sites/{site}/cameras/{camera}/photo")
+    def camera_photo(u: User, site: str, camera: str) -> Response:
+        return jpeg(svc.still(u[0], site, camera))
+
+    @app.post("/api/sites/{site}/contacts")
+    def add_contact(u: User, site: str, b: Contact) -> dict:
+        return {"id": svc.save_contact(u[0], site, None, b.model_dump())}
+
+    @app.put("/api/sites/{site}/contacts/{contact}")
+    def edit_contact(u: User, site: str, contact: str, b: Contact) -> dict:
+        return {"id": svc.save_contact(u[0], site, contact, b.model_dump())}
+
+    @app.delete("/api/sites/{site}/contacts/{contact}")
+    def remove_contact(u: User, site: str, contact: str) -> dict:
+        svc.remove_contact(u[0], site, contact)
+        return {"ok": True}
+
+    @app.get("/api/alerts")
+    def alerts(u: User, before: float | None = None) -> dict:
+        return {"alerts": svc.alerts(u[0], before)}
+
+    @app.get("/api/alerts/{alert}")
+    def alert(u: User, alert: str) -> dict:
+        return svc.alert(u[0], alert)
+
+    @app.post("/api/alerts/{alert}")
+    def answer(u: User, alert: str, b: Answer) -> dict:
+        svc.answer(u[0], alert, b.answer, svc._account(u[0])["name"])
+        return {"ok": True}
+
+    @app.get("/api/alerts/{alert}/photo/{n}")
+    def alert_photo(u: User, alert: str, n: int) -> Response:
+        return jpeg(svc.alert_photo(u[0], alert, n))
+
+    @app.post("/api/push")
+    def add_push(u: User, b: Push) -> dict:
+        svc.add_push(*u, b.endpoint)
+        return {"ok": True}
+
+    @app.post("/api/push/off")
+    def remove_push(u: User, b: Push) -> dict:
+        svc.remove_push(u[0], b.endpoint)
+        return {"ok": True}
+
+    @app.get("/api/alarm")
+    def alarm(u: User) -> dict:
+        a = svc.alarm(u[0])
+        if not a:
+            return {"alert": None}
+        title = f"{'Test: ' if a['test'] else ''}{label(a['species'])} at {a['site_name']}" if a["type"] == "detection" else f"Message from {a['site_name']}"
+        return {"alert": {"id": a["id"], "title": title, "text": a["text"] or a["camera"], "urgent": a["status"] == "open"}}
+
+    def jpeg(data: bytes | None) -> Response:
+        if not data:
+            raise NotFound
+        return Response(data, media_type="image/jpeg", headers={"Cache-Control": "private, max-age=300"})
+
+    # ---------------------------------------------------------------- site phones
+    @app.post("/v1/link")
+    def link(request: Request, b: Link) -> dict:
+        limit.check("link", who(request), 10, 600)
+        limit.check("link", "everybody", 300, 600)
+        return svc.link(b.code, b.device_name, b.app_version)
+
+    def phone(authorization: Annotated[str, Header()] = "") -> dict:
+        found = svc.device_for_key(authorization[7:].strip()) if authorization.startswith("Bearer ") else None
+        if not found:
+            raise Problem("This phone is no longer linked. Link it again.", 401)
+        return found
+
+    Phone = Annotated[dict, Depends(phone)]
+
+    @app.post("/v1/heartbeat")
+    def heartbeat(d: Phone, b: Heartbeat) -> dict:
+        return svc.heartbeat(d, b.model_dump())
+
+    @app.post("/v1/reports")
+    def report(d: Phone, report: Annotated[str, Form()], photos: Annotated[list[UploadFile], File()] = []) -> dict:
+        try:
+            r = Report.model_validate(json.loads(report))
+        except (ValidationError, ValueError):
+            raise Problem("Report is not valid") from None
+        if r.kind == "detection" and not (r.camera and r.species):
+            raise Problem("A detection needs camera and species")
+        images = [p.file.read(MAX_PHOTO_BYTES + 1) for p in photos[:3]]
+        if any(len(i) > MAX_PHOTO_BYTES or not is_jpeg(i) for i in images):
+            raise Problem("Photos must be JPEG, at most 2 MB each")
+        return svc.report(d, r.model_dump(), images)
+
+    @app.post("/v1/camera-photo")
+    async def still(request: Request, d: Phone, camera: Annotated[str, Field(max_length=100)]) -> dict:
+        from starlette.concurrency import run_in_threadpool
+
+        data = await request.body()
+        if len(data) > 500_000 or not is_jpeg(data):
+            raise Problem("Send one JPEG, at most 500 KB")
+        await run_in_threadpool(svc.camera_photo, d, camera, data)
+        return {"ok": True}
+
+    @app.get("/link")
+    def link_page(code: str = "") -> HTMLResponse:
+        """Seen when the QR code is scanned with a normal camera app instead of the site app."""
+        digits = re.sub(r"\D", "", code)[:8]
+        shown = f'<p class="code">{digits[:4]} {digits[4:]}</p>' if len(digits) == 8 else ""
+        name = html.escape(cfg.product_name)
+        return simple_page("Link a site phone", f"<h1>Open the {name} site app</h1><p>On the phone that stays at the site, open the app, tap Link this phone, then scan the code again or type it:</p>{shown}")
+
+    # ---------------------------------------------------------------- the link in a message
+    # Opening it changes nothing: WhatsApp and email scanners open links by themselves.
+    @app.get("/a/{token}")
+    def show(token: str) -> HTMLResponse:
+        found = svc.open_link(token)
+        if not found:
+            return simple_page("Link not valid", "<h1>This link is not valid</h1><p>It may be too old.</p>", 404)
+        a, e = found["alert"], html.escape
+        when = datetime.fromtimestamp(a["ts"], ZoneInfo(a["timezone"])).strftime("%d %b %Y, %I:%M %p")
+        if a["type"] == "health":
+            return simple_page("Message", f"<h1>Message from {e(a['site_name'])}</h1><p>{when}</p><p>{e(a['text'])}</p>")
+        title = ("Test: " if a["test"] else "") + label(a["species"]) + " detected"
+        out = [f"<h1>{e(title)}</h1><p>{e(a['site_name'])}, {e(a['camera'])}<br>{when}</p>"]
+        if a["photos"]:
+            out.append(f'<img src="/a/{token}/photo" alt="Photo from the camera">')
+        if a["status"] in ("confirmed", "false"):
+            said = "is handling this" if a["status"] == "confirmed" else "marked this as a false alarm"
+            out.append(f"<p class=note><b>{e(a['closed_by'])}</b> {said}. Nobody else will be called.</p>")
+        elif a["status"] in ("open", "unanswered"):
+            out.append(
+                f'<form method="post" action="/a/{token}"><button class="btn" name="answer" value="confirmed">I will handle this</button>'
+                '<button class="btn quiet" name="answer" value="false">False alarm</button></form>'
+            )
+        return simple_page(title, "".join(out))
+
+    @app.post("/a/{token}")
+    def answer_link(token: str, answer: Annotated[Literal["confirmed", "false"], Form()]) -> RedirectResponse:
+        found = svc.open_link(token)
+        if not found:
+            raise NotFound
+        svc.answer(found["account"], found["alert"]["id"], answer, found["person"])
+        return RedirectResponse(f"/a/{token}", 303)
+
+    @app.get("/a/{token}/photo")
+    def link_photo(token: str) -> Response:
+        found = svc.open_link(token)
+        return jpeg(svc.alert_photo(found["account"], found["alert"]["id"], 0) if found else None)
+
+    # ---------------------------------------------------------------- the app itself
+    files = {p.name: p for p in WEB.iterdir() if p.is_file()}
+
+    @app.get("/")
+    def index() -> FileResponse:
+        return FileResponse(WEB / "index.html", media_type="text/html", headers={"Cache-Control": "no-cache"})
+
+    @app.get("/demo")
+    def demo() -> HTMLResponse:
+        """The same app on made-up data, in the visitor's browser. Nothing is saved."""
+        page = (WEB / "index.html").read_text("utf-8").replace('<script src="/app.js">', '<script src="/demo.js"></script>\n<script src="/app.js">')
+        return HTMLResponse(page, headers={"Cache-Control": "no-cache"})
+
+    @app.get("/{name}")
+    def asset(name: str) -> Response:
+        if name == "app.webmanifest":
+            return JSONResponse(
+                {
+                    "name": cfg.product_name, "short_name": cfg.product_name, "start_url": "/", "display": "standalone", "id": "/",
+                    "background_color": "#0c1d17", "theme_color": "#0c1d17",
+                    "icons": [{"src": f"/icon-{n}.png", "sizes": f"{n}x{n}", "type": "image/png", "purpose": p} for n in (192, 512) for p in ("any", "maskable")],
+                },
+                media_type="application/manifest+json", headers={"Cache-Control": "no-cache"},
+            )
+        path = files.get(name)
+        if not path or path.suffix not in TYPES:
+            raise NotFound
+        keep = "public, max-age=31536000, immutable" if path.suffix == ".woff2" else "no-cache"
+        return FileResponse(path, media_type=TYPES[path.suffix], headers={"Cache-Control": keep})
+
+    return app

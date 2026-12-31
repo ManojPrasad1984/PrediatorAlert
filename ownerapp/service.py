@@ -1,0 +1,907 @@
+"""The rules of the owner app. No web code here.
+
+Partitions: "a:<account>" holds everything of one account, "email" finds an account by address,
+"device" holds the site phones, "link" the open link codes, "due" the alerts still being worked on.
+All of it is in the store, so a restart in the middle of an alert carries on with the next contact.
+"""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import hmac
+import logging
+import os
+import re
+import secrets
+import threading
+import time
+import urllib.request
+from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime
+from zoneinfo import ZoneInfo
+
+from ownerapp.channels import CHANNELS, Channel, Outgoing, build_channels
+from ownerapp.push import Gone, Pusher, allowed
+from ownerapp.settings import Settings
+from ownerapp.store import Exists, Store, build_store
+
+log = logging.getLogger(__name__)
+
+SESSION_SECONDS = 60 * 86400
+LINK_SECONDS = 15 * 60
+MIN_PASSWORD = 10
+BIG_ANIMALS = {"tiger", "leopard", "sloth_bear", "elephant", "lion"}  # everything goes out at once
+STUCK_SECONDS = 120
+PHOTO_CHUNK = 1_400_000  # characters; a Cosmos document may hold 2 MB
+MAX_PHOTOS = 4
+PAUSES = (30, 120, 480)
+MAX_SITES = 20
+MAX_CONTACTS = 10
+MAX_CAMERAS_PER_SITE = 64
+
+
+class Problem(Exception):
+    """Something the person can put right. The text is shown to them."""
+
+    def __init__(self, text: str, status: int = 422):
+        super().__init__(text)
+        self.status = status
+
+
+class NotFound(Problem):
+    def __init__(self):
+        super().__init__("Not found.", 404)
+
+
+def label(species: str) -> str:
+    return species.replace("_", " ").capitalize()
+
+
+def digest(text: str) -> str:
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
+def hash_password(password: str) -> str:
+    salt = os.urandom(16)
+    got = hashlib.scrypt(password.encode(), salt=salt, n=2**14, r=8, p=1, dklen=32)
+    return f"{salt.hex()}${got.hex()}"
+
+
+def check_password(password: str, stored: str) -> bool:
+    salt, want = stored.split("$")
+    got = hashlib.scrypt(password.encode(), salt=bytes.fromhex(salt), n=2**14, r=8, p=1, dklen=32)
+    return hmac.compare_digest(got.hex(), want)
+
+
+_DUMMY = hash_password(secrets.token_hex(8))  # same work for unknown emails, so timing tells nothing
+
+
+def acct(account_id: str) -> str:
+    return f"a:{account_id}"
+
+
+def in_hours(minute: int, start: int, end: int) -> bool:
+    """start == end means all day; a span may run past midnight."""
+    return start == end or (start <= minute < end if start < end else minute >= start or minute < end)
+
+
+class Service:
+    def __init__(self, cfg: Settings, store: Store | None = None, channels: dict[str, Channel] | None = None):
+        self.cfg = cfg
+        self.store = store or build_store(cfg)
+        self.channels = channels or build_channels(cfg)
+        self._locks: dict[str, threading.RLock] = defaultdict(threading.RLock)
+        self._due: dict[tuple[str, str], float] = {}  # (account, alert) -> when to look at it next
+        self.pool = ThreadPoolExecutor(max_workers=8, thread_name_prefix="send")
+        self._last_silent_check = 0.0
+        self._last_awake = 0.0
+        system = self.store.get("system", "keys")
+        if not system:
+            try:
+                self.store.create("system", {"id": "keys", "links": secrets.token_hex(32), "vapid": Pusher.new_key()})
+            except Exists:
+                pass
+            system = self.store.get("system", "keys")
+        self._link_secret = system["links"].encode()
+        self.pusher = Pusher(system["vapid"], cfg.public_url)
+        for d in self.store.list("due", "due"):
+            self._due[(d["account"], d["id"])] = 0.0
+
+    # ---------------------------------------------------------------- accounts
+    def signup(self, email: str, password: str, name: str, code: str = "") -> tuple[str, str]:
+        """Returns (session token, recovery code). The recovery code is shown only now."""
+        if self.cfg.signup_code and not hmac.compare_digest(code.strip().encode(), self.cfg.signup_code.encode()):
+            raise Problem("That invitation code is not right.")
+        email, name = email.strip().lower(), name.strip()
+        if not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", email):
+            raise Problem("Please enter a valid email address.")
+        if not name:
+            raise Problem("Please enter your name.")
+        self._check_new_password(password)
+        account_id, recovery = secrets.token_hex(8), self._recovery()
+        try:
+            self.store.create("email", {"id": digest(email), "account": account_id})
+        except Exists:
+            raise Problem("There is already an account with this email. Sign in instead.") from None
+        self.store.put(
+            acct(account_id),
+            {
+                "id": "account", "email": email, "name": name, "password": hash_password(password),
+                "recovery": digest(recovery.replace("-", "")), "plan": self.cfg.trial_plan, "trial": True,
+                "created": time.time(), "failed": 0, "locked_until": 0,
+            },
+        )
+        return self._new_session(account_id), recovery
+
+    @staticmethod
+    def _recovery() -> str:
+        raw = "".join(secrets.choice("ABCDEFGHJKMNPQRSTUVWXYZ23456789") for _ in range(16))
+        return "-".join(raw[i : i + 4] for i in range(0, 16, 4))
+
+    @staticmethod
+    def _check_new_password(password: str) -> None:
+        if len(password) < MIN_PASSWORD:
+            raise Problem(f"Use at least {MIN_PASSWORD} characters for the password.")
+
+    def _account_by_email(self, email: str) -> tuple[str, dict] | None:
+        found = self.store.get("email", digest(email.strip().lower()))
+        account = found and self.store.get(acct(found["account"]), "account")
+        return (found["account"], account) if account else None
+
+    def _new_session(self, account_id: str) -> str:
+        sid, secret = secrets.token_hex(8), secrets.token_urlsafe(32)
+        self.store.put(acct(account_id), {"id": f"session-{sid}", "kind": "session", "ts": time.time(), "hash": digest(secret)}, SESSION_SECONDS)
+        return f"{account_id}.{sid}.{secret}"
+
+    def login(self, email: str, password: str) -> str:
+        """Five wrong passwords lock the account for 15 minutes."""
+        wrong = Problem("Wrong email or password. After 5 wrong tries the account is locked for 15 minutes.", 401)
+        found = self._account_by_email(email)
+        if not found:
+            check_password(password, _DUMMY)
+            raise wrong
+        account_id, _ = found
+        with self._locks[account_id]:
+            account = self._account(account_id)
+            now = time.time()
+            if now < account["locked_until"] or not check_password(password, account["password"]):
+                if now >= account["locked_until"]:
+                    account["failed"] += 1
+                    if account["failed"] >= 5:
+                        account.update(failed=0, locked_until=now + 900)
+                    self.store.put(acct(account_id), account)
+                raise wrong
+            if account["failed"]:
+                account["failed"] = 0
+                self.store.put(acct(account_id), account)
+        return self._new_session(account_id)
+
+    def session(self, token: str) -> tuple[str, str] | None:
+        """(account id, session id) for a valid session cookie."""
+        m = re.fullmatch(r"([0-9a-f]{16})\.([0-9a-f]{16})\.([\w-]{20,80})", token or "", re.ASCII)
+        doc = m and self.store.get(acct(m[1]), f"session-{m[2]}")
+        return (m[1], m[2]) if doc and hmac.compare_digest(doc["hash"], digest(m[3])) else None
+
+    def logout(self, account_id: str, sid: str) -> None:
+        self.store.delete(acct(account_id), f"session-{sid}")
+
+    def _end_sessions(self, account_id: str, keep: str = "") -> None:
+        for s in self.store.list(acct(account_id), "session"):
+            if s["id"] != f"session-{keep}":
+                self.store.delete(acct(account_id), s["id"])
+        for p in self.store.list(acct(account_id), "push"):  # a signed-out phone must not ring either
+            if p.get("session") != keep:
+                self.store.delete(acct(account_id), p["id"])
+
+    def reset(self, email: str, recovery: str, password: str) -> tuple[str, str]:
+        """A new password with the recovery code, which is then replaced. Returns (session, new code)."""
+        self._check_new_password(password)
+        found = self._account_by_email(email)
+        given = digest(re.sub(r"[\s-]", "", recovery).upper())
+        if not found or not hmac.compare_digest(found[1]["recovery"], given):
+            raise Problem("The email or the recovery code is not right.", 401)
+        account_id = found[0]
+        with self._locks[account_id]:
+            account, code = self._account(account_id), self._recovery()
+            account.update(password=hash_password(password), recovery=digest(code.replace("-", "")), failed=0, locked_until=0)
+            self.store.put(acct(account_id), account)
+            self._end_sessions(account_id)
+        return self._new_session(account_id), code
+
+    def change_password(self, account_id: str, sid: str, old: str, new: str) -> None:
+        self._check_new_password(new)
+        with self._locks[account_id]:
+            account = self._account(account_id)
+            if not check_password(old, account["password"]):
+                raise Problem("Your present password is not right.")
+            account["password"] = hash_password(new)
+            self.store.put(acct(account_id), account)
+            self._end_sessions(account_id, keep=sid)
+
+    def rename(self, account_id: str, name: str) -> None:
+        if not name.strip():
+            raise Problem("Please enter your name.")
+        with self._locks[account_id]:
+            self.store.put(acct(account_id), {**self._account(account_id), "name": name.strip()})
+
+    def delete_account(self, account_id: str, password: str) -> None:
+        with self._locks[account_id]:
+            account = self._account(account_id)
+            if not check_password(password, account["password"]):
+                raise Problem("Your password is not right.")
+            for site in self._sites(account_id):
+                self._drop_devices(site)
+            for key in [k for k in self._due if k[0] == account_id]:
+                self._forget(key)
+            self.store.delete("email", digest(account["email"]))
+            self.store.drop(acct(account_id))
+
+    def _account(self, account_id: str) -> dict:
+        doc = self.store.get(acct(account_id), "account")
+        if not doc:
+            raise NotFound
+        return doc
+
+    # ---------------------------------------------------------------- plans
+    def set_plan(self, account_id: str, plan_id: str) -> None:
+        """Test mode: there is no payment provider yet, so the plan changes and no money moves."""
+        plan = self.cfg.plan_by_id.get(plan_id)
+        if not plan:
+            raise NotFound
+        with self._locks[account_id]:
+            active = self._active_cameras(self._sites(account_id))
+            if active > plan["cameras"]:
+                raise Problem(f"{plan['name']} covers {plan['cameras']} active cameras and you have {active}. Switch off {active - plan['cameras']} first.")
+            self.store.put(acct(account_id), {**self._account(account_id), "plan": plan_id, "trial": False, "plan_since": time.time()})
+
+    def _plan(self, account: dict) -> dict:
+        return self.cfg.plan_by_id.get(account["plan"], self.cfg.plans[0])
+
+    @staticmethod
+    def _active_cameras(sites: list[dict]) -> int:
+        return sum(c["active"] for s in sites for c in s["cameras"].values())
+
+    def _usage(self, account_id: str) -> dict:
+        doc_id = f"usage-{datetime.now(ZoneInfo('Asia/Kolkata')):%Y-%m}"
+        return self.store.get(acct(account_id), doc_id) or {"id": doc_id, "alerts": 0}
+
+    # ---------------------------------------------------------------- sites
+    def _sites(self, account_id: str) -> list[dict]:
+        return sorted(self.store.list(acct(account_id), "site"), key=lambda s: s["ts"])
+
+    def _site(self, account_id: str, site_id: str) -> dict:
+        doc = self.store.get(acct(account_id), f"site-{site_id}")
+        if not doc:
+            raise NotFound
+        return doc
+
+    def add_site(self, account_id: str, name: str, timezone: str = "Asia/Kolkata") -> str:
+        if not name.strip():
+            raise Problem("Please give the site a name.")
+        try:
+            ZoneInfo(timezone)
+        except Exception:
+            raise Problem("Unknown time zone.") from None
+        with self._locks[account_id]:
+            if len(self._sites(account_id)) >= MAX_SITES:
+                raise Problem(f"One account can have {MAX_SITES} sites.")
+            site_id = secrets.token_hex(6)
+            self.store.put(
+                acct(account_id),
+                {
+                    "id": f"site-{site_id}", "kind": "site", "ts": time.time(), "name": name.strip(), "timezone": timezone,
+                    "cameras": {}, "contacts": [], "devices": [], "paused_until": 0,
+                },
+            )
+        return site_id
+
+    def edit_site(self, account_id: str, site_id: str, name: str | None = None, pause: int | None = None) -> None:
+        with self._locks[account_id]:
+            site = self._site(account_id, site_id)
+            if name is not None:
+                if not name.strip():
+                    raise Problem("Please give the site a name.")
+                site["name"] = name.strip()
+            if pause is not None:
+                if pause and pause not in PAUSES:
+                    raise Problem("Choose one of the offered pause lengths.")
+                site["paused_until"] = time.time() + pause * 60 if pause else 0
+            self.store.put(acct(account_id), site)
+
+    def _drop_devices(self, site: dict) -> None:
+        for device_id in site["devices"]:
+            self.store.delete("device", device_id)
+
+    def delete_site(self, account_id: str, site_id: str) -> None:
+        with self._locks[account_id]:
+            site = self._site(account_id, site_id)
+            self._drop_devices(site)
+            for a in self.store.list(acct(account_id), "alert"):
+                if a["site"] == site_id:
+                    self._forget((account_id, a["id"]))
+                    for i in range(a["photos"]):
+                        self._drop_photo(account_id, f"{a['id']}-{i}")
+                    self.store.delete(acct(account_id), a["id"])
+            for cam in site["cameras"]:
+                self._drop_photo(account_id, self._still(site_id, cam))
+            self.store.delete(acct(account_id), site["id"])
+
+    # ---------------------------------------------------------------- cameras
+    def edit_camera(self, account_id: str, site_id: str, camera_id: str, change: dict) -> None:
+        with self._locks[account_id]:
+            site = self._site(account_id, site_id)
+            cam = site["cameras"].get(camera_id)
+            if not cam:
+                raise NotFound
+            if change.get("active") and not cam["active"]:
+                plan = self._plan(self._account(account_id))
+                if self._active_cameras(self._sites(account_id)) >= plan["cameras"]:
+                    raise Problem(f"Your {plan['name']} plan covers {plan['cameras']} active cameras. Switch another one off, or choose a bigger plan.", 409)
+            if "label" in change:
+                change["label"] = change["label"].strip() or cam["name"]
+            if not change.get("animals", cam["animals"]) and not change.get("people", cam["people"]):
+                raise Problem("Choose animals, people or both. To stop all alerts, switch the camera off.")
+            cam.update({k: change[k] for k in ("label", "active", "animals", "people", "start", "end") if k in change})
+            cam["muted"] = 0
+            self.store.put(acct(account_id), site)
+
+    def remove_camera(self, account_id: str, site_id: str, camera_id: str) -> None:
+        with self._locks[account_id]:
+            site = self._site(account_id, site_id)
+            if not site["cameras"].pop(camera_id, None):
+                raise NotFound
+            self._drop_photo(account_id, self._still(site_id, camera_id))
+            self.store.put(acct(account_id), site)
+
+    # ---------------------------------------------------------------- contacts
+    def save_contact(self, account_id: str, site_id: str, contact_id: str | None, data: dict) -> str:
+        name, phone, email = data["name"].strip(), re.sub(r"[\s()-]", "", data["phone"]), data["email"].strip()
+        channels = [c for c in CHANNELS if c in data["channels"]]
+        if not name:
+            raise Problem("Please enter a name.")
+        if not channels:
+            raise Problem("Choose at least one way to reach them.")
+        if re.fullmatch(r"[6-9]\d{9}", phone, re.ASCII):
+            phone = "+91" + phone
+        if set(channels) - {"email"} and not re.fullmatch(r"\+[1-9]\d{7,14}", phone, re.ASCII):
+            raise Problem("Please enter a 10-digit mobile number, or one that starts with + and the country code.")
+        if "email" in channels and not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", email):
+            raise Problem("Please enter a valid email address.")
+        with self._locks[account_id]:
+            site = self._site(account_id, site_id)
+            person = {"id": contact_id or secrets.token_hex(4), "name": name, "phone": phone, "email": email, "step": data["step"], "channels": channels}
+            if contact_id:
+                if contact_id not in {c["id"] for c in site["contacts"]}:
+                    raise NotFound
+                site["contacts"] = [person if c["id"] == contact_id else c for c in site["contacts"]]
+            else:
+                if len(site["contacts"]) >= MAX_CONTACTS:
+                    raise Problem(f"One site can have {MAX_CONTACTS} people.")
+                site["contacts"].append(person)
+            site["contacts"].sort(key=lambda c: c["step"])
+            self.store.put(acct(account_id), site)
+        return person["id"]
+
+    def remove_contact(self, account_id: str, site_id: str, contact_id: str) -> None:
+        with self._locks[account_id]:
+            site = self._site(account_id, site_id)
+            left = [c for c in site["contacts"] if c["id"] != contact_id]
+            if len(left) == len(site["contacts"]):
+                raise NotFound
+            site["contacts"] = left
+            self.store.put(acct(account_id), site)
+
+    # ---------------------------------------------------------------- site phones
+    def link_code(self, account_id: str, site_id: str) -> dict:
+        self._site(account_id, site_id)
+        for _ in range(5):
+            code = f"{secrets.randbelow(10**8):08d}"
+            try:
+                self.store.create("link", {"id": code, "account": account_id, "site": site_id}, LINK_SECONDS)
+                return {"code": code, "url": f"{self.cfg.public_url}/link?code={code}", "seconds": LINK_SECONDS}
+            except Exists:
+                continue
+        raise Problem("Please try again.", 503)
+
+    def link(self, code: str, device_name: str, version: str) -> dict:
+        code = re.sub(r"\D", "", code)
+        found = self.store.get("link", code) if len(code) == 8 else None
+        if not found:
+            raise Problem("This code is wrong or too old. Get a new one in the owner app.", 404)
+        account_id = found["account"]
+        with self._locks[account_id]:
+            if not self.store.get("link", code):  # used at the same moment
+                raise Problem("This code was already used. Get a new one in the owner app.", 404)
+            self.store.delete("link", code)
+            site = self._site(account_id, found["site"])
+            device_id, secret = secrets.token_hex(8), secrets.token_urlsafe(32)
+            now = time.time()
+            self.store.put(
+                "device",
+                {
+                    "id": device_id, "kind": "device", "ts": now, "hash": digest(secret), "account": account_id, "site": found["site"],
+                    "name": device_name.strip() or "Site phone", "version": version, "last_seen": now, "silent": False,
+                },
+            )
+            site["devices"].append(device_id)
+            self.store.put(acct(account_id), site)
+        return {"key": f"{device_id}.{secret}", "site_name": site["name"], "server": self.cfg.public_url, "heartbeat_seconds": self.cfg.heartbeat_seconds}
+
+    def device_for_key(self, key: str) -> dict | None:
+        m = re.fullmatch(r"([0-9a-f]{16})\.([\w-]{20,80})", key or "", re.ASCII)
+        doc = m and self.store.get("device", m[1])
+        return doc if doc and hmac.compare_digest(doc["hash"], digest(m[2])) else None
+
+    def remove_device(self, account_id: str, site_id: str, device_id: str) -> None:
+        with self._locks[account_id]:
+            site = self._site(account_id, site_id)
+            if device_id not in site["devices"]:
+                raise NotFound
+            self.store.delete("device", device_id)
+            site["devices"].remove(device_id)
+            for cam in [k for k in site["cameras"] if k.startswith(device_id + "-")]:
+                self._drop_photo(account_id, self._still(site_id, cam))
+                del site["cameras"][cam]
+            self.store.put(acct(account_id), site)
+
+    @staticmethod
+    def _camera_key(device_id: str, cid: str) -> str:
+        """Safe in addresses and ids, whatever the phone calls its camera."""
+        return f"{device_id}-{cid if re.fullmatch(r'[A-Za-z0-9_-]{1,40}', cid, re.ASCII) else digest(cid)[:16]}"
+
+    def _add_camera(self, account_id: str, site: dict, key: str, cid: str, name: str) -> dict | None:
+        if len(site["cameras"]) >= MAX_CAMERAS_PER_SITE:
+            return None
+        plan = self._plan(self._account(account_id))
+        room = self._active_cameras([s for s in self._sites(account_id) if s["id"] != site["id"]] + [site]) < plan["cameras"]
+        cam = {
+            "cid": cid, "name": name, "label": name, "active": room, "over_plan": not room, "animals": True, "people": True,
+            "start": 0, "end": 0, "online": True, "on": True, "muted": 0, "photo_at": 0, "since": time.time(),
+        }
+        site["cameras"][key] = cam
+        return cam
+
+    def muted(self, site: dict, device_id: str) -> list[str]:
+        return [c["cid"] for k, c in site["cameras"].items() if k.startswith(device_id + "-") and not c["active"]]
+
+    def heartbeat(self, device: dict, body: dict, now: float | None = None) -> dict:
+        now = now or time.time()
+        account_id = device["account"]
+        with self._locks[account_id]:
+            site = self._site(account_id, device["site"])
+            stored = self.store.get("device", device["id"])
+            if not stored:
+                raise NotFound
+            was_silent = stored["silent"]
+            stored.update({k: body[k] for k in ("battery", "charging", "temp_c") if body.get(k) is not None})
+            stored.update(last_seen=now, silent=False, version=body.get("app_version") or stored["version"])
+            self.store.put("device", stored)
+            cameras = body.get("cameras")
+            offline = set(body.get("cameras_offline") or [])
+            if cameras is None:  # the older format names only the cameras that are down
+                cameras = [{"name": n, "online": False} for n in offline]
+                for k, c in site["cameras"].items():
+                    if k.startswith(device["id"] + "-") and c["name"] not in offline:
+                        c["online"] = True
+            else:
+                seen = set()
+                for c in cameras:
+                    seen.add(self._camera_key(device["id"], c.get("id") or c["name"]))
+                for k in [k for k in site["cameras"] if k.startswith(device["id"] + "-") and k not in seen]:
+                    self._drop_photo(account_id, self._still(device["site"], k))
+                    del site["cameras"][k]  # taken out on the phone
+            for c in cameras:
+                cid = c.get("id") or c["name"]
+                key = self._camera_key(device["id"], cid)
+                cam = site["cameras"].get(key) or self._add_camera(account_id, site, key, cid, c["name"])
+                if cam:
+                    if cam["label"] == cam["name"]:
+                        cam["label"] = c["name"]
+                    cam.update(name=c["name"], online=c.get("online", True), on=c.get("on", True))
+            self.store.put(acct(account_id), site)
+        if was_silent:
+            self._health(account_id, device["site"], f"{stored['name']} is back online. The site is being watched again.", now)
+        return {"ok": True, "site_name": site["name"], "heartbeat_seconds": self.cfg.heartbeat_seconds, "muted": self.muted(site, device["id"])}
+
+    # ---------------------------------------------------------------- photos
+    @staticmethod
+    def _still(site_id: str, camera_id: str) -> str:
+        return f"still-{site_id}-{camera_id}"
+
+    def _put_photo(self, account_id: str, photo_id: str, data: bytes, ttl: int | None) -> None:
+        text = base64.b64encode(data).decode()
+        parts = [text[i : i + PHOTO_CHUNK] for i in range(0, len(text), PHOTO_CHUNK)]
+        for i, part in reversed(list(enumerate(parts))):
+            self.store.put(acct(account_id), {"id": f"photo-{photo_id}-{i}", "parts": len(parts), "jpeg": part}, ttl)
+
+    def _get_photo(self, account_id: str, photo_id: str) -> bytes | None:
+        first = self.store.get(acct(account_id), f"photo-{photo_id}-0")
+        if not first:
+            return None
+        parts = [first] + [self.store.get(acct(account_id), f"photo-{photo_id}-{i}") for i in range(1, first["parts"])]
+        return base64.b64decode("".join(p["jpeg"] for p in parts)) if all(parts) else None
+
+    def _drop_photo(self, account_id: str, photo_id: str) -> None:
+        first = self.store.get(acct(account_id), f"photo-{photo_id}-0")
+        for i in range(first["parts"] if first else 0):
+            self.store.delete(acct(account_id), f"photo-{photo_id}-{i}")
+
+    def camera_photo(self, device: dict, cid: str, data: bytes) -> None:
+        account_id, key = device["account"], self._camera_key(device["id"], cid)
+        with self._locks[account_id]:
+            site = self._site(account_id, device["site"])
+            cam = site["cameras"].get(key)
+            if not cam:
+                raise NotFound
+            if not cam["active"]:
+                return  # switched off: we keep no pictures from it
+            self._put_photo(account_id, self._still(device["site"], key), data, self.cfg.retention_days * 86400)
+            cam["photo_at"] = time.time()
+            self.store.put(acct(account_id), site)
+
+    def still(self, account_id: str, site_id: str, camera_id: str) -> bytes | None:
+        return self._get_photo(account_id, self._still(site_id, camera_id))
+
+    def alert_photo(self, account_id: str, alert_id: str, n: int) -> bytes | None:
+        return self._get_photo(account_id, f"{alert_id}-{n}")
+
+    # ---------------------------------------------------------------- alerts
+    def report(self, device: dict, r: dict, photos: list[bytes], now: float | None = None) -> dict:
+        """A detection or a message from a site phone. The same uid twice is one alert."""
+        now = now or time.time()
+        account_id, site_id = device["account"], device["site"]
+        alert_id = "alert-" + digest(f"{device['id']}:{r['uid']}")[:24]
+        with self._locks[account_id]:
+            site = self._site(account_id, site_id)
+            answer = {"id": alert_id, "new": False, "muted": self.muted(site, device["id"])}
+            if self.store.get(acct(account_id), alert_id) or self.store.get(acct(account_id), f"seen-{alert_id}"):
+                return answer
+            age = max(0.0, r["sent_at"] - r["ts"])
+            ts = now - age
+            stored = self.store.get("device", device["id"])
+            if stored:
+                self.store.put("device", {**stored, "last_seen": max(now, stored["last_seen"])})
+            if r["kind"] == "health":
+                self._new_alert(account_id, site_id, site, alert_id, ts, "info", now, kind="health", text=r.get("text", ""))
+                return {**answer, "new": True}
+            cid = r.get("camera_id") or r["camera"]
+            key = self._camera_key(device["id"], cid)
+            cam = site["cameras"].get(key) or next((c for k, c in site["cameras"].items() if k.startswith(device["id"] + "-") and c["name"] == r["camera"]), None)
+            if not cam:
+                cam = self._add_camera(account_id, site, key, cid, r["camera"])
+                self.store.put(acct(account_id), site)
+            test = bool(r.get("test"))
+            if cam and not test and not self._wanted(site, cam, r["species"], ts):
+                cam["muted"] += 1
+                self.store.put(acct(account_id), site)
+                self._seen(account_id, alert_id)
+                return answer
+            where = cam["label"] if cam else r["camera"]
+            late = age > self.cfg.late_seconds
+            if not test and (parent := self._same_sighting(account_id, site_id, cid, r["species"], ts, late)):
+                room = MAX_PHOTOS - parent["photos"]
+                for i, p in enumerate(photos[: min(1, room)]):
+                    self._put_photo(account_id, f"{parent['id']}-{parent['photos'] + i}", p, self.cfg.retention_days * 86400)
+                    parent["photos"] += 1
+                parent["repeats"] += 1
+                parent["last_ts"] = max(parent.get("last_ts", 0), ts)
+                self._save_alert(account_id, parent)
+                self._seen(account_id, alert_id)
+                return answer
+            for i, p in enumerate(photos[:3]):
+                self._put_photo(account_id, f"{alert_id}-{i}", p, self.cfg.retention_days * 86400)
+            status = "paused" if ts < site["paused_until"] and not test else "info" if late else "open"
+            self._new_alert(
+                account_id, site_id, site, alert_id, ts, status, now, camera=where, camera_id=cid, species=r["species"], rule=r.get("rule", ""),
+                confidence=r.get("confidence"), photos=min(3, len(photos)), test=test, late=late,
+            )
+        return {**answer, "new": True}
+
+    def _seen(self, account_id: str, alert_id: str) -> None:
+        self.store.put(acct(account_id), {"id": f"seen-{alert_id}"}, 7 * 86400)
+
+    @staticmethod
+    def _wanted(site: dict, cam: dict, species: str, ts: float) -> bool:
+        local = datetime.fromtimestamp(ts, ZoneInfo(site["timezone"]))
+        kind = "people" if species == "person" else "animals"
+        return cam["active"] and cam[kind] and in_hours(local.hour * 60 + local.minute, cam["start"], cam["end"])
+
+    def _same_sighting(self, account_id: str, site_id: str, cid: str, species: str, ts: float, late: bool) -> dict | None:
+        """A false alarm must never hide the real thing that comes after it, nor a delayed report a live one."""
+        for a in self.store.list(acct(account_id), "alert", limit=50, since=ts - self.cfg.group_seconds):
+            if (
+                a["site"] == site_id and a.get("camera_id") == cid and a.get("species") == species and not a["test"]
+                and a["status"] in (("info",) if late else ("open", "confirmed"))
+                and abs(max(a["ts"], a.get("last_ts", 0)) - ts) <= self.cfg.group_seconds and ts - a["ts"] <= 6 * self.cfg.group_seconds
+            ):
+                return a
+        return None
+
+    def _new_alert(self, account_id: str, site_id: str, site: dict, alert_id: str, ts: float, status: str, now: float, **extra) -> dict:
+        a = {
+            "id": alert_id, "kind": "alert", "type": "detection", "ts": ts, "received": now, "site": site_id, "site_name": site["name"],
+            "timezone": site["timezone"], "camera": "", "species": "", "rule": "", "confidence": None, "text": "", "photos": 0, "repeats": 0,
+            "test": False, "late": False, "status": status, "step": 0, "round": 1, "next_at": None, "messages": [], "closed_by": "", "closed_at": None,
+            **{("type" if k == "kind" else k): v for k, v in extra.items()},
+        }
+        if status in ("open", "info"):
+            a["push"] = self._push(account_id)
+            urgent = a["species"] in BIG_ANIMALS or a["test"] or not a["push"]
+            if status == "open" and not urgent:
+                a["next_at"] = now + self.cfg.app_first_seconds
+            elif not self._next_step(account_id, a, site, now):
+                a["next_at"] = now + 900 if status == "open" else None  # nobody to call: leave it open for the app
+            self.store.put("due", {"id": alert_id, "kind": "due", "ts": now, "account": account_id})
+            self._due[(account_id, alert_id)] = 0.0
+        self._save_alert(account_id, a)
+        return a
+
+    def _save_alert(self, account_id: str, a: dict) -> None:
+        self.store.put(acct(account_id), a, self.cfg.retention_days * 86400)
+
+    def _health(self, account_id: str, site_id: str, text: str, now: float) -> None:
+        with self._locks[account_id]:
+            site = self._site(account_id, site_id)
+            self._new_alert(account_id, site_id, site, "alert-" + secrets.token_hex(12), now, "info", now, kind="health", text=text)
+
+    def test_alert(self, account_id: str, site_id: str) -> str:
+        with self._locks[account_id]:
+            site = self._site(account_id, site_id)
+            if not site["contacts"] and not self.store.list(acct(account_id), "push", limit=1):
+                raise Problem("Add a person to alert first, or switch on alarms on this phone.")
+            now = time.time()
+            a = self._new_alert(account_id, site_id, site, "alert-" + secrets.token_hex(12), now, "open", now, camera="Test camera", species="leopard", test=True)
+        return a["id"]
+
+    def _next_step(self, account_id: str, a: dict, site: dict, now: float, after: int = 0) -> bool:
+        steps = sorted({c["step"] for c in site["contacts"] if c["step"] > after})
+        if not steps:
+            return False
+        people = [c for c in site["contacts"] if c["step"] == steps[0]]
+        for p in people:
+            wanted = p["channels"]
+            if a["status"] == "info":  # not urgent: do not ring, unless a call is the only way to reach them
+                wanted = [ch for ch in wanted if ch != "call"] or wanted
+            for ch in wanted:
+                a["messages"].append(
+                    {"n": len(a["messages"]), "contact": p["id"], "name": p["name"], "channel": ch, "step": steps[0], "round": a["round"],
+                     "status": "queued", "attempts": 0, "at": now, "error": ""}
+                )
+        if not a["test"] and a["type"] == "detection":
+            usage = self._usage(account_id)
+            usage["alerts"] += len(people)
+            self.store.put(acct(account_id), usage)
+        a.update(step=steps[0], next_at=now + self.cfg.confirm_seconds)
+        return True
+
+    # ---------------------------------------------------------------- the worker
+    def tick(self, now: float | None = None) -> None:
+        """Everything that is due. Called every second."""
+        now = now or time.time()
+        for key, at in list(self._due.items()):
+            if now >= at:
+                try:
+                    self._work(key, now)
+                except Exception:  # one bad alert must not hold up the others
+                    log.exception("Alert %s: error, trying again", key[1])
+                    self._due[key] = now + 5
+        if now - self._last_silent_check >= 300:
+            self._last_silent_check = now
+            self.find_silent(now)
+        if self._due and self.cfg.public_url.startswith("https://") and now - self._last_awake > 60:
+            self._last_awake = now  # a free server sleeps when nobody visits: not in the middle of an alert
+            self.pool.submit(self._stay_awake)
+
+    def _stay_awake(self) -> None:
+        try:
+            urllib.request.urlopen(f"{self.cfg.public_url}/healthz", timeout=20).close()
+        except OSError as exc:
+            log.warning("Could not reach our own address: %s", exc)
+
+    def _forget(self, key: tuple[str, str]) -> None:
+        self._due.pop(key, None)
+        self.store.delete("due", key[1])
+
+    def _work(self, key: tuple[str, str], now: float) -> None:
+        account_id, alert_id = key
+        with self._locks[account_id]:
+            a = self.store.get(acct(account_id), alert_id)
+            site = a and self.store.get(acct(account_id), f"site-{a['site']}")
+            if not a or not site:
+                return self._forget(key)
+            for m in a["messages"]:
+                if m["status"] == "sending" and now - m["at"] > STUCK_SECONDS:
+                    m["status"] = "queued"  # cut off by a restart: twice is better than never
+                if m["status"] == "queued" and a["status"] in ("confirmed", "false"):
+                    m["status"] = "cancelled"
+            if a["status"] == "open" and a["next_at"] is not None:
+                current = [m for m in a["messages"] if m["step"] == a["step"] and m["round"] == a["round"]]
+                all_failed = bool(current) and all(m["status"] in ("failed", "cancelled") for m in current)
+                time_up = now >= a["next_at"]
+                if time_up or all_failed:
+                    if not self._next_step(account_id, a, site, now, after=a["step"]) and time_up:
+                        if a["step"] and a["round"] < self.cfg.rounds:
+                            a["round"] += 1
+                            if not self._next_step(account_id, a, site, now):
+                                a["status"] = "unanswered"
+                        else:
+                            a["status"] = "unanswered"
+            due = [m for m in a["messages"] if m["status"] == "queued" and m["at"] <= now]
+            people = {c["id"]: c for c in site["contacts"]}
+            for m in due:
+                m["status"] = "sending" if m["contact"] in people else "cancelled"
+                m["at"] = now
+            due = [m for m in due if m["status"] == "sending"]
+            self._save_alert(account_id, a)
+            photo = self.alert_photo(account_id, alert_id, 0) if due and a["photos"] and any(m["channel"] == "email" for m in due) else None
+            waiting = [m["at"] + (STUCK_SECONDS if m["status"] == "sending" else 0) for m in a["messages"] if m["status"] in ("queued", "sending")]
+            if a["status"] == "open" and a["next_at"] is not None:
+                waiting.append(a["next_at"])
+            if waiting:
+                self._due[key] = min(waiting)
+            else:
+                self._forget(key)
+        for m in due:
+            self.pool.submit(self._send, account_id, a, site, dict(m), people[m["contact"]], photo)
+
+    def _send(self, account_id: str, a: dict, site: dict, m: dict, person: dict, photo: bytes | None) -> None:
+        channel = self.channels[m["channel"]]
+        try:
+            subject, text = self.message_text(account_id, a, site, person["id"])
+            channel.send(Outgoing(m["channel"], person["phone"], person["email"], subject, text, photo))
+            result = {"status": "sent" if channel.live else "test", "error": ""}
+        except Exception as exc:  # any provider failure: retry, then give up on this channel
+            log.warning("Alert %s: %s attempt %d failed: %s", a["id"], m["channel"], m["attempts"] + 1, exc)
+            result = {"status": "queued" if m["attempts"] + 1 < self.cfg.send_attempts else "failed", "error": f"{exc}"[:200]}
+        try:
+            with self._locks[account_id]:
+                fresh = self.store.get(acct(account_id), a["id"])
+                if not fresh:
+                    return
+                target = fresh["messages"][m["n"]]
+                target.update(result, attempts=m["attempts"] + 1, at=time.time())
+                if result["status"] == "queued":
+                    target["at"] += self.cfg.retry_seconds * target["attempts"]
+                self._save_alert(account_id, fresh)
+                if (account_id, a["id"]) in self._due:
+                    self._due[(account_id, a["id"])] = 0.0
+        except Exception:
+            log.exception("Alert %s: result not saved", a["id"])
+
+    def message_text(self, account_id: str, a: dict, site: dict, contact_id: str) -> tuple[str, str]:
+        product = self.cfg.product_name
+        when = datetime.fromtimestamp(a["ts"], ZoneInfo(site["timezone"])).strftime("%d %b, %I:%M %p")
+        if a["type"] == "health":
+            return f"{product}: message from {site['name']}", f"{product}: {site['name']}, {when}\n{a['text']}"
+        what = f"{label(a['species'])} detected"
+        head = "TEST, no danger" if a["test"] else "DELAYED ALERT" if a["late"] else "ALERT"
+        lines = [f"{product} {head}: {what}", f"{site['name']}, {a['camera']}", when]
+        lines += ["See the photo and answer:", f"{self.cfg.public_url}/a/{self.link_token(account_id, a['id'], contact_id)}"]
+        return f"{product} {head}: {what} at {site['name']}", "\n".join(lines)
+
+    def find_silent(self, now: float) -> None:
+        for d in self.store.list("device", "device"):
+            if d["silent"] or now - d["last_seen"] < self.cfg.silent_seconds:
+                continue
+            with self._locks[d["account"]]:
+                fresh = self.store.get("device", d["id"])
+                if not fresh or fresh["silent"] or fresh["last_seen"] != d["last_seen"]:
+                    continue
+                self.store.put("device", {**fresh, "silent": True})
+                minutes = int((now - d["last_seen"]) // 60)
+                try:
+                    self._health(d["account"], d["site"], f"No word from {d['name']} for {minutes} minutes. The site is not being watched. Check its power and internet.", now)
+                except NotFound:
+                    self.store.delete("device", d["id"])
+
+    # ---------------------------------------------------------------- app alarms
+    def add_push(self, account_id: str, sid: str, endpoint: str) -> None:
+        if len(endpoint) > 1000 or not allowed(endpoint):
+            raise Problem("This browser cannot receive alarms.")
+        if len(self.store.list(acct(account_id), "push")) >= 20:
+            raise Problem("Alarms are already on for 20 devices.")
+        self.store.put(acct(account_id), {"id": f"push-{digest(endpoint)[:32]}", "kind": "push", "ts": time.time(), "endpoint": endpoint, "session": sid})
+
+    def remove_push(self, account_id: str, endpoint: str) -> None:
+        self.store.delete(acct(account_id), f"push-{digest(endpoint)[:32]}")
+
+    def _push(self, account_id: str) -> int:
+        """Rings every phone where the owner switched alarms on. Returns how many."""
+        subs = self.store.list(acct(account_id), "push")
+        for s in subs:
+            self.pool.submit(self._push_one, account_id, s)
+        return len(subs)
+
+    def _push_one(self, account_id: str, sub: dict) -> None:
+        try:
+            self.pusher.send(sub["endpoint"])
+        except Gone:
+            self.store.delete(acct(account_id), sub["id"])
+        except Exception as exc:
+            log.warning("App alarm failed: %s", exc)
+
+    # ---------------------------------------------------------------- answering
+    def answer(self, account_id: str, alert_id: str, status: str, by: str) -> None:
+        with self._locks[account_id]:
+            a = self.alert(account_id, alert_id)
+            if a["type"] != "detection":
+                raise NotFound
+            a.update(status=status, closed_by=by, closed_at=time.time(), next_at=None)
+            self._save_alert(account_id, a)
+            if (account_id, alert_id) in self._due:
+                self._due[(account_id, alert_id)] = 0.0
+
+    def link_token(self, account_id: str, alert_id: str, contact_id: str) -> str:
+        body = f"{account_id}-{alert_id.removeprefix('alert-')}-{contact_id}"
+        return f"{body}-{hmac.new(self._link_secret, body.encode(), hashlib.sha256).hexdigest()[:40]}"
+
+    def open_link(self, token: str) -> dict | None:
+        """The alert behind the link in a message, or None if the link is wrong or too old."""
+        m = re.fullmatch(r"([0-9a-f]{16})-([0-9a-f]{24})-([0-9a-f]{8})-[0-9a-f]{40}", token, re.ASCII)
+        if not m or not hmac.compare_digest(token, self.link_token(m[1], f"alert-{m[2]}", m[3])):
+            return None
+        a = self.store.get(acct(m[1]), f"alert-{m[2]}")
+        site = a and self.store.get(acct(m[1]), f"site-{a['site']}")
+        person = site and next((c for c in site["contacts"] if c["id"] == m[3]), None)
+        return {"account": m[1], "alert": a, "person": person["name"]} if person else None
+
+    # ---------------------------------------------------------------- what the app shows
+    def alert(self, account_id: str, alert_id: str) -> dict:
+        a = self.store.get(acct(account_id), alert_id) if re.fullmatch(r"alert-[0-9a-f]{24}", alert_id, re.ASCII) else None
+        if not a:
+            raise NotFound
+        return a
+
+    def alerts(self, account_id: str, before: float | None = None, limit: int = 40) -> list[dict]:
+        return self.store.list(acct(account_id), "alert", limit=limit, before=before)
+
+    def alarm(self, account_id: str) -> dict | None:
+        """For the phone that was just rung: the newest thing it should show."""
+        recent = [a for a in self.alerts(account_id, limit=5) if time.time() - a["received"] < 900 and a["status"] in ("open", "info", "unanswered")]
+        return recent[0] if recent else None
+
+    def state(self, account_id: str) -> dict:
+        account, now = self._account(account_id), time.time()
+        sites = []
+        for s in self._sites(account_id):
+            devices = []
+            for d in filter(None, (self.store.get("device", i) for i in s["devices"])):
+                view = {k: d.get(k) for k in ("id", "name", "version", "last_seen", "battery", "charging", "temp_c")}
+                devices.append(view | {"online": now - d["last_seen"] < self.cfg.silent_seconds, "heard": "battery" in d or bool(s["cameras"])})
+            up = {d["id"] for d in devices if d["online"]}
+            cameras = [{"id": k, **{x: v for x, v in c.items() if x != "cid"}, "phone_online": k.split("-")[0] in up} for k, c in s["cameras"].items()]
+            sites.append(
+                {
+                    "id": s["id"].removeprefix("site-"), "name": s["name"], "timezone": s["timezone"],
+                    "paused_until": s["paused_until"] if s["paused_until"] > now else 0,
+                    "contacts": s["contacts"], "devices": devices, "cameras": sorted(cameras, key=lambda c: c["since"]),
+                }
+            )
+        return {
+            "now": now,
+            "account": {"name": account["name"], "email": account["email"], "plan": account["plan"], "trial": account["trial"]},
+            "usage": {"alerts": self._usage(account_id)["alerts"], "cameras": self._active_cameras(self._sites(account_id))},
+            "sites": sites,
+            "alerts": self.alerts(account_id),
+            "push_devices": len(self.store.list(acct(account_id), "push")),
+        }
+
+
+class Worker(threading.Thread):
+    def __init__(self, service: Service, every: float = 1.0):
+        super().__init__(name="alert-worker", daemon=True)
+        self.service = service
+        self.every = every
+        self._stop_event = threading.Event()
+
+    def stop(self) -> None:
+        self._stop_event.set()
+
+    def run(self) -> None:
+        while not self._stop_event.wait(self.every):
+            try:
+                self.service.tick()
+            except Exception:  # one bad moment must not end alerting
+                log.exception("Worker error, trying again")

@@ -1,0 +1,12 @@
+# The owner app server (ownerapp/): web app, site phone API and alerts. Port 8080.
+FROM python:3.12-slim
+
+ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
+WORKDIR /app
+COPY requirements-ownerapp.txt .
+RUN pip install --no-cache-dir --compile -r requirements-ownerapp.txt
+COPY ownerapp ownerapp
+RUN python -m compileall -q ownerapp && useradd --create-home --uid 10001 app && mkdir -p data && chown app data
+USER app
+EXPOSE 8080
+CMD ["python", "-m", "ownerapp"]

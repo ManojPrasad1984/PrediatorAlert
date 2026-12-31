@@ -1,0 +1,9 @@
+# The owner app server (ownerapp/). Needs no camera or detection packages.
+fastapi>=0.115
+uvicorn>=0.30
+python-multipart>=0.0.18
+cryptography>=43
+segno>=1.6
+tzdata
+# Only for WATCHDOG_STORE=cosmos:
+azure-cosmos>=4.7

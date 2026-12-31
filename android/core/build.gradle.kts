@@ -29,5 +29,6 @@ tasks.test {
     // Optional: folder with models/ and photos/ and ref.json (see android/README.md)
     environment("WATCHDOG_PARITY_DIR", System.getenv("WATCHDOG_PARITY_DIR") ?: "")
     environment("WATCHDOG_SERVER_TEST", System.getenv("WATCHDOG_SERVER_TEST") ?: "")
+    environment("WATCHDOG_RTSP_TEST", System.getenv("WATCHDOG_RTSP_TEST") ?: "")
     testLogging { showStandardStreams = true; events("failed", "skipped") }
 }

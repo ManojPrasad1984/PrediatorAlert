@@ -60,7 +60,7 @@ object Status {
 }
 
 fun loadDetector(context: Context, animals: Boolean, people: Boolean): Detector {
-    val env = OrtEnvironment.getEnvironment()
+    val env = OrtEnvironment.getEnvironment().apply { setTelemetry(false) }
     // Half the processor cores: about as fast as all of them, because phones mix fast and slow ones, and cooler.
     val threads = (Runtime.getRuntime().availableProcessors() / 2).coerceIn(2, 4)
     fun model(file: String, classes: Map<String, String>) =

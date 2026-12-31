@@ -14,9 +14,9 @@ import java.nio.ByteOrder
 /**
  * Gets pictures out of the phone's video decoder through the graphics chip. Reading the
  * decoder's own format directly fails on some phones; this works on all of them.
- * Create, use and release it on the thread of [handler].
+ * Create and release it on the thread of [handler].
  */
-class GlFrameReader(handler: Handler, private val maxWidth: Int, private val due: () -> Boolean, private val onFrame: (RgbaImage) -> Unit) {
+class GlFrameReader(handler: Handler, private val maxWidth: Int, private val onFrame: (RgbaImage) -> Unit) {
     val surface: Surface
     private val texture: SurfaceTexture
     private val display = EGL14.eglGetDisplay(EGL14.EGL_DEFAULT_DISPLAY)
@@ -81,8 +81,8 @@ class GlFrameReader(handler: Handler, private val maxWidth: Int, private val due
 
     private fun next() {
         current()
-        texture.updateTexImage() // always, or the decoder stops
-        if (width == 0 || !due()) return
+        texture.updateTexImage()
+        if (width == 0) return
         texture.getTransformMatrix(matrix)
         GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, framebuffer[0])
         GLES20.glViewport(0, 0, width, height)

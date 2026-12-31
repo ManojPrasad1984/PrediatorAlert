@@ -21,13 +21,21 @@ class RtspLoginTest {
                     while (true) {
                         val head = generateSequence { r.readLine() }.takeWhile { it.isNotEmpty() }.toList()
                         if (head.isEmpty()) break
-                        val url = head[0].split(' ')[1]
+                        val (method, url) = head[0].split(' ')
                         val auth = head.find { it.startsWith("Authorization:") }
-                        val challenge = "WWW-Authenticate: Digest realm=\"Login to X\", nonce=\"abc\"\r\n"
-                        val good = RtspLogin.authorization(challenge, "admin", password, url)
-                        if (auth != null) tries.incrementAndGet()
-                        val answer = if (auth == "Authorization: $good") "RTSP/1.0 200 OK\r\nCSeq: 2\r\n\r\n"
-                        else "RTSP/1.0 401 Unauthorized\r\n${challenge}Content-Length: 3\r\n\r\nabc"
+                        val challenge = "Digest realm=\"Login to X\", nonce=\"abc\""
+                        val good = RtspClient.digest(challenge, "admin", password, method, url, 1)
+                        if (method == "DESCRIBE" && auth != null) tries.incrementAndGet()
+                        val base = "rtsp://127.0.0.1:${server.localPort}/cam/realmonitor?channel=1&subtype=0"
+                        val sdp = "v=0\r\na=control:*\r\nm=audio 0 RTP/AVP 8\r\na=control:trackID=1\r\n" +
+                            "m=video 0 RTP/AVP 96\r\na=control:trackID=0\r\na=rtpmap:96 H264/90000\r\n"
+                        val answer = when {
+                            auth != "Authorization: $good" -> "RTSP/1.0 401 Unauthorized\r\nWWW-Authenticate: $challenge\r\nContent-Length: 3\r\n\r\nabc"
+                            method == "DESCRIBE" -> "RTSP/1.0 200 OK\r\nContent-Base: $base/\r\nContent-Length: ${sdp.length}\r\n\r\n$sdp"
+                            // The address FFmpeg uses with these recorders. Anything else is not found.
+                            url == "$base/trackID=0" -> "RTSP/1.0 200 OK\r\nSession: 7;timeout=60\r\n\r\n"
+                            else -> "RTSP/1.0 404 Not Found\r\n\r\n"
+                        }
                         s.getOutputStream().write(answer.toByteArray())
                     }
                 }
@@ -55,6 +63,6 @@ class RtspLoginTest {
     }
 
     @Test fun `nobody there is not a refusal`() {
-        assertEquals(Login.UNREACHABLE, RtspLogin.check("rtsp://a:b@127.0.0.1:1/x", 500))
+        assertEquals(Login.UNREACHABLE, LoginGuard(mutableSetOf()).check("rtsp://a:b@127.0.0.1:1/x"))
     }
 }

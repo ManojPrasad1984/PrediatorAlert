@@ -14,6 +14,7 @@ import android.widget.Button
 import android.widget.CheckBox
 import android.widget.EditText
 import android.widget.LinearLayout
+import android.widget.Switch
 import android.widget.TextView
 
 /** Small building blocks, so the app needs no user-interface library. */
@@ -30,7 +31,7 @@ class Ui(private val c: Context) {
     fun column(vararg children: View, pad: Int = 0) = LinearLayout(c).apply {
         orientation = LinearLayout.VERTICAL
         setPadding(dp(pad), dp(pad), dp(pad), dp(pad))
-        children.forEach { addView(it, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT)) }
+        children.forEach { if (it.layoutParams != null) addView(it) else addView(it, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT)) }
     }
 
     fun row(vararg children: View) = LinearLayout(c).apply {
@@ -76,6 +77,15 @@ class Ui(private val c: Context) {
     fun check(s: String, on: Boolean, onChange: (Boolean) -> Unit = {}) = CheckBox(c).apply {
         text = s
         textSize = 16f
+        isChecked = on
+        minHeight = dp(48)
+        setOnCheckedChangeListener { _, v -> onChange(v) }
+    }
+
+    fun switch(s: String, on: Boolean, onChange: (Boolean) -> Unit) = Switch(c).apply {
+        text = s
+        textSize = 18f
+        typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
         isChecked = on
         minHeight = dp(48)
         setOnCheckedChangeListener { _, v -> onChange(v) }

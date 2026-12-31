@@ -131,32 +131,40 @@ class MainActivity : Activity() {
         testButton = ui.button("Test this phone") { selfTest(test, testButton) }
         val loadNote = ui.note("Opens your cameras again and again until there are 10, as hard as this phone can work. No alerts are raised.")
         val loadButton = ui.button("") { toggleLoadTest() }
-        var shown: List<Status.Camera>? = null
+        var shown: List<String>? = null
         var fixesShown: List<String>? = null
 
         refresh = {
             val list = Status.cameras.takeIf { Status.running }.orEmpty()
             val live = list.count { it.state == CameraState.LIVE }
+            val names = when {
+                settings.missing() != null -> emptyList()
+                settings.loadTest -> list.map { it.name }
+                else -> settings.cameraNames()
+            }
+            val off = if (settings.loadTest) 0 else names.count { settings.isOff(it) }
             title.text = when {
                 settings.on && settings.loadTest -> "Test with $live of ${list.size} cameras"
                 !settings.on -> "Not watching"
+                names.isNotEmpty() && off == names.size -> "Every camera is off"
                 !Status.running -> "Starting"
                 live == list.size -> if (live == 1) "Watching 1 camera" else "Watching $live cameras"
                 else -> "Watching $live of ${list.size} cameras"
             }
-            title.setTextColor(ui.color(if (settings.on && (!Status.running || live == list.size)) R.color.good else R.color.bad))
+            title.setTextColor(ui.color(if (settings.on && (off == 0 || off < names.size) && (!Status.running || live == list.size)) R.color.good else R.color.bad))
             detail.text = if (settings.loadTest) "No alerts are raised during this test. Let it run 15 minutes, then send a screenshot of this page." else settings.missing()?.let { "$it Open Setup." }
                 ?: listOfNotNull("animals".takeIf { settings.animals }, "people".takeIf { settings.people })
-                    .joinToString(" and ", "Looking for ", " at ${settings.siteName}")
+                    .joinToString(" and ", "Looking for ", " at ${settings.siteName}") +
+                    if (off == 0) "" else if (off == 1) ". 1 camera is turned off" else ". $off cameras are turned off"
             button.text = if (settings.on) "Stop watching" else "Start watching"
             loadButton.text = if (settings.loadTest) "End the 10-camera test" else "Start the 10-camera test"
             loadButton.shown(!settings.phoneCamera)
             loadNote.shown(!settings.phoneCamera)
 
-            if (shown !== list && shown != list) {
-                shown = list
+            if (shown != names) {
+                shown = names
                 cameras.removeAllViews()
-                list.forEach { cameras.addView(cameraCard(it)) }
+                names.forEach { cameras.addView(cameraCard(it)) }
             }
             for (n in 0 until cameras.childCount) (cameras.getChildAt(n).tag as () -> Unit)()
 
@@ -196,11 +204,24 @@ class MainActivity : Activity() {
         )
     }
 
-    private fun cameraCard(c: Status.Camera): View {
-        val picture = ImageView(this).apply { adjustViewBounds = true; contentDescription = "Newest picture from ${c.name}" }
+    private fun cameraCard(name: String): View {
+        val picture = ImageView(this).apply { adjustViewBounds = true; contentDescription = "Newest picture from $name" }
         val state = ui.note("")
-        return ui.card(ui.heading(c.name), state, picture).apply {
-            tag = {
+        val top = if (settings.loadTest) ui.heading(name) else ui.switch(name, !settings.isOff(name)) { on ->
+            settings.setOff(name, !on)
+            if (settings.on) GuardService.start(this, reload = true)
+            refresh()
+        }
+        return ui.card(top, state, picture).apply {
+            tag = tag@{
+                val c = Status.cameras.find { it.name == name }.takeIf { Status.running }
+                val off = !settings.loadTest && settings.isOff(name)
+                picture.shown(c != null && !off)
+                if (off || c == null) {
+                    state.text = if (off) "Off. This camera is not being watched" else "Not watching"
+                    state.setTextColor(ui.color(if (off) R.color.bad else R.color.soft))
+                    return@tag
+                }
                 val pace = if (c.state == CameraState.LIVE && c.checkSeconds > 0) ", checked every %.1f seconds".format(c.checkSeconds) else ""
                 state.text = c.state.label + pace + if (c.behind && c.state == CameraState.LIVE) ". Falling behind: use fewer cameras on this phone" else ""
                 state.setTextColor(ui.color(if (!c.behind && c.state == CameraState.LIVE || c.state == CameraState.CONNECTING) R.color.soft else R.color.bad))
@@ -349,7 +370,7 @@ class MainActivity : Activity() {
         val sharp = ui.check("Use the sharp picture for 1 or 2 cameras (finds animals farther away)", s.sharp)
         val result = ui.note("")
         val recorder = ui.column(
-            brands, ui.labelled("Address (several IP cameras: put a comma between)", host), ui.labelled("User name", user), ui.labelled("Password", password),
+            ui.note("Make of the recorder or camera"), brands, ui.labelled("Address (several IP cameras: put a comma between)", host), ui.labelled("User name", user), ui.labelled("Password", password),
             ui.labelled("Camera numbers, up to 10 cameras in all", channels), sharp,
         ).apply { shown(!s.phoneCamera) }
         val fromRecorder = View.generateViewId()

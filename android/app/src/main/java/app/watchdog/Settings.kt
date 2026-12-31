@@ -72,23 +72,36 @@ class Settings(context: Context) {
 
     fun cameras(): List<CameraSetup> {
         val real = realCameras()
-        if (!loadTest || phoneCamera || real.isEmpty()) return real
+        if (!loadTest || phoneCamera || real.isEmpty()) return real.filter { !isOff(it.name) }
         return List(MAX_CAMERAS) { CameraSetup("Test ${it + 1}: ${real[it % real.size].name}", real[it % real.size].url) }
     }
 
+    /** Every camera that is set up, also those that are turned off. */
+    fun cameraNames(): List<String> =
+        if (phoneCamera) listOf(PHONE) else hosts().flatMap { h -> channelNumbers().map { cameraName(h, it) } }
+
+    private fun cameraName(host: String, n: Int) = if (hosts().size == 1) "Camera $n" else "Camera $n at $host"
+
+    /** Cameras the person turned off, for example one that gives false alerts. */
+    fun isOff(name: String) = name in p.getStringSet("off", emptySet())!!
+
+    fun setOff(name: String, off: Boolean) {
+        val now = p.getStringSet("off", emptySet())!!
+        p.edit().putStringSet("off", if (off) now + name else now - name).commit()
+    }
+
     private fun realCameras(): List<CameraSetup> =
-        if (phoneCamera) listOf(CameraSetup("Phone camera", null))
+        if (phoneCamera) listOf(CameraSetup(PHONE, null))
         else hosts().flatMap { h ->
             channelNumbers().map { n ->
-                val name = if (hosts().size == 1) "Camera $n" else "Camera $n at $h"
-                CameraSetup(name, RtspUrl.recorder(brand, h, user, password, n, sharp && !loadTest && cameraCount() <= SHARP_CAMERAS))
+                CameraSetup(cameraName(h, n), RtspUrl.recorder(brand, h, user, password, n, sharp && !loadTest && cameraNames().count { !isOff(it) } <= SHARP_CAMERAS))
             }
         }
 
     /** One recorder, or several IP cameras that share a password. */
     fun hosts() = host.split(',', ' ').map { it.trim() }.filter { it.isNotEmpty() }.distinct()
 
-    fun cameraCount() = if (phoneCamera) 1 else hosts().size * channelNumbers().size
+    fun cameraCount() = cameraNames().size
 
     fun server() = if (serverUrl.isBlank() || loadTest) null else ServerConfig(serverUrl, siteKey, siteId.trim(), siteName)
 
@@ -108,6 +121,7 @@ class Settings(context: Context) {
     }
 
     companion object {
+        private const val PHONE = "Phone camera"
         const val MAX_CAMERAS = 10
         /** With more cameras than this the recorder's light stream is used, or the phone cannot keep up. */
         const val SHARP_CAMERAS = 2

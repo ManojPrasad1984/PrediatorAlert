@@ -131,7 +131,7 @@ const PAGES = {
       : bad.length ? `${bad.map(c => c.label).join(', ')}: no picture. Check the camera's power and cable.` : s.paused_until ? '' : open.length ? '' : s.devices.length ? `All quiet at ${s.name}.` : `Set up ${s.name} below.`
     const recent = S.alerts.filter(a => a.site === s.id).slice(0, 5)
     const last = s.devices.map(d => d.last_seen).sort((a, b) => b - a)[0]
-    return h`${open.map(a => h`<div class="band open"><div class="pic">${a.photos ? h`<img src="${api.photo(a, 0)}" alt="${cap(a.species)} on ${a.camera}">` : ''}<div>
+    return h`${window.DEMO ? h`<p style="background:var(--mint);color:var(--night);padding:9px 18px;font-size:16px"><b>Demo.</b> Names, sightings and photos are samples. Photos: にほ (CC BY 2.0), LILA camera traps.</p>` : ''}${open.map(a => h`<div class="band open"><div class="pic">${a.photos ? h`<img src="${api.photo(a, 0)}" alt="${cap(a.species)} on ${a.camera}">` : ''}<div>
         <h1>${a.test ? 'Test: ' : ''}${cap(a.species)} at ${a.camera}</h1><p style="margin-top:10px">${a.site_name}, ${clock(a.ts, a.timezone)}, ${ago(a.ts)}.${a.repeats ? ` Seen ${n1(a.repeats, 'more time')} since.` : ''}</p>
         <div class="row"><button class="btn" data-do="answer" data-id="${a.id}" data-as="confirmed" data-key="yes-${a.id}">I will handle this</button><button class="btn quiet" data-do="answer" data-id="${a.id}" data-as="false" data-key="no-${a.id}">False alarm</button></div>
         <p style="margin-top:12px"><a href="#${a.id}">Who was told</a></p></div></div></div>`)}
@@ -321,7 +321,7 @@ const ACTIONS = {
   },
   'rename-me': () => ask('Your name', field('name', 'Name', `required maxlength="100" value="${val(S.account.name)}"`, 'Shown when you answer an alert.'), 'Save', v => api.call('PATCH', '/me', { name: v.name })),
   password: () => ask('Change password', h`${field('old', 'Present password', 'type="password" required autocomplete="current-password"')}${field('new', 'New password', 'type="password" required minlength="10" autocomplete="new-password"', 'At least 10 characters.')}`, 'Change it', v => post('/password', { old: v.old, new: v.new })),
-  async logout() { await pushOff(true); await post('/logout'); S = null; door() },
+  async logout() { if (window.DEMO) return toast('Not part of the demo.'); await pushOff(true); await post('/logout'); S = null; door() },
   'delete-me': () => ask('Delete your account?', h`<p>All sites, cameras, people and alerts are deleted, and the site phones stop reporting. It cannot be undone.</p>${field('password', 'Your password', 'type="password" required autocomplete="current-password"')}`, 'Delete everything', async v => { await post('/delete-account', { password: v.password }); S = null; door() }, { fire: 1 }),
   sound: () => { siren(); setTimeout(quiet, 2500) },
   async install() { installer.prompt(); await installer.userChoice; installer = null; draw() },

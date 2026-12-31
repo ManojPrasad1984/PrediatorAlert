@@ -3,4 +3,6 @@
 !predatoralert/
 !deploy/demo/
 !models/*.onnx
+!requirements-ownerapp.txt
+!ownerapp/
 **/__pycache__

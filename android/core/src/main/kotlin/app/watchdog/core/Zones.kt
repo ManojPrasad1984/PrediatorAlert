@@ -140,6 +140,7 @@ class ZoneWatcher(
 
     private val tracks = mutableListOf<Track>()
     private val parked = HashMap<String, MutableList<Parked>>()
+    private val left = mutableListOf<Pair<Box, Double>>() // vehicles that were reported
     private val quietUntil = HashMap<String, Double>()
 
     fun armed(now: Double) = zones.any { it.armed(now, zoneId()) }
@@ -267,6 +268,10 @@ class ZoneWatcher(
             p.missed++
             if (p.missed < 3 || now - since < 3) continue
             gone += p
+            // The detector may have drawn two boxes around one vehicle.
+            if (left.any { (b, t) -> now - t < cooldown && b.iou(p.box) > 0.3f }) continue
+            left.removeAll { now - it.second >= cooldown }
+            left += p.box to now
             alert = ZoneAlert(z, "The vehicle at ${z.name} has moved", p.detection, now)
         }
         list.removeAll(gone)

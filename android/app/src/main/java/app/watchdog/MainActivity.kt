@@ -191,7 +191,10 @@ class MainActivity : Activity() {
                 camera.shown(true)
                 scanner = QrScanner(this, camera, onText = { text ->
                     val c = LinkCode.parse(text)
-                    if (c == null) { if (!working) say("This is not a WatchDog code.") } else { scanner?.stop(); camera.shown(false); scan.shown(true); trade(c) }
+                    if (c == null) { if (!working) say( // the text itself is never shown or kept: it can hold a sign-in secret
+                        if (text.startsWith("otpauth", ignoreCase = true)) "This picture is for your authenticator app. To link this phone, open the owner app and tap Link the site phone."
+                        else "This is not a WatchDog code.",
+                    ) } else { scanner?.stop(); camera.shown(false); scan.shown(true); trade(c) }
                 }, onProblem = { camera.shown(false); scan.shown(true); say("The camera did not start. Type the code instead.") }).also { it.start() }
             }
         }

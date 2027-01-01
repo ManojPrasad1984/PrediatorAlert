@@ -30,6 +30,8 @@ class Settings:
     trial_plan: str = "intermediate"
     behind_proxy: bool = False  # trust the last X-Forwarded-For address
     heartbeat_seconds: int = 3600  # how often a site phone reports, so a free server can sleep in between
+    report_seconds: int = 600  # the same for version 2 phones, which are missed after two reports
+    wake_base: str = "https://ntfy.sh"  # free, content-free wake-up line to a version 2 phone; "off" = only by the clock
     silent_seconds: int = 3720  # no word from a phone for this long: the owner is told
     app_first_seconds: int = 60  # not a big animal: the free app alarm gets this head start
     confirm_seconds: int = 90  # then wait this long before the next contact

@@ -15,6 +15,7 @@ from ownerapp.web import create_app
 
 JPEG = b"\xff\xd8\xff\xe0" + b"x" * 500
 H = {"X-WatchDog": "1"}
+SEALED = base64.b64encode(b"s" * 256).decode()
 
 
 class FakeCosmos:
@@ -541,9 +542,10 @@ def test_every_address_refuses_another_customer(owner, svc):
     alert, person = detect(phone)["id"], contact(owner)
     s = state(owner)["sites"][0]
     session = owner.get("/api/sessions").json()["sessions"][0]["id"]
-    ids = {"site": owner.site, "device": s["devices"][0]["id"], "camera": s["cameras"][0]["id"], "contact": person, "alert": alert, "session": session, "invite": "0" * 16, "n": "0"}
+    ids = {"site": owner.site, "device": s["devices"][0]["id"], "camera": s["cameras"][0]["id"], "contact": person, "alert": alert, "session": session, "recorder": "r1", "invite": "0" * 16, "n": "0"}
     bodies = {
-        "answer": {"answer": "false"}, "edit_site": {"name": "Taken"}, "edit_camera": {"active": False}, "link_code": {"replaces": ids["device"]},
+        "answer": {"answer": "false"}, "edit_site": {"name": "Taken"}, "edit_camera": {"active": False}, "edit_phone": {"name": "Taken"}, "save_recorder": {"host": "10.0.0.1", "login": SEALED},
+        "command": {"type": "search"}, "link_code": {"replaces": ids["device"]},
         "change_email": {"email": "x@y.in", "password": "x"}, "change_phone": {"phone": "9876543210"},
         "add_contact": {"name": "T", "phone": "9876543210", "channels": ["sms"]}, "edit_contact": {"name": "T", "phone": "9876543210", "channels": ["sms"]},
     }
@@ -833,7 +835,9 @@ def test_large_photo_and_delete_everything(owner, svc):
     assert owner.post("/api/delete-account", json={"password": "long enough"}).status_code == 200
     assert phone.post("/v1/heartbeat", json={}).status_code == 401
     account = [k for k in (svc.store.c.d if isinstance(svc.store, CosmosStore) else [r[:2] for r in svc.store._run("SELECT pk,id FROM docs")])]
-    assert {pk for pk, _ in account} == {"system"}
+    assert {pk for pk, _ in account} == {"system", "device"}
+    left = [svc.store.get(*k) for k in account if k[0] == "device"]  # only what tells the phone to forget its cameras
+    assert all(d.keys() <= {"id", "kind", "ts", "hash", "pk", "ttl"} for d in left), left
 
 
 def test_bad_reports(owner):
@@ -857,3 +861,197 @@ def test_push_token_is_valid():
     p.key.public_key().verify(der, f"{head}.{body}".encode(), ec.ECDSA(hashes.SHA256()))
     assert json.loads(base64.urlsafe_b64decode(body + "=="))["aud"] == "https://fcm.googleapis.com"
     assert not push.allowed("https://fcm.googleapis.com.evil.in/") and not push.allowed("http://fcm.googleapis.com/") and not push.allowed("https://x@evil.in/")
+
+
+class Phone2:
+    """A version 2 site phone: it applies what it is told and says how it is."""
+
+    def __init__(self, owner, replaces="", key="QUJD"):
+        code = owner.post(f"/api/sites/{owner.site}/link-code", json={"replaces": replaces}).json()["code"]
+        self.c, self.rev, self.settings, self.live = TestClient(owner.app), 0, {"cameras": [], "recorders": []}, True
+        self.linked = self.c.post("/v1/link", json={"code": code, "device_name": "realme", "api": 2, "public_key": key}).json()
+        self.c.headers["Authorization"] = "Bearer " + self.linked["key"]
+        self.id = self.linked["key"].split(".")[0]
+
+    def beat(self, **kw):
+        cams = [{"id": c["id"], "name": c["name"], "state": ("live" if self.live else "unreachable") if c["on"] else "off"} for c in self.settings["cameras"]]
+        r = self.c.post("/v1/heartbeat", json={"api": 2, "rev": self.rev, "watching": True, "cameras": cams, "problems": [], **kw})
+        assert r.status_code == 200, r.text
+        self.last = r.json()
+        if "settings" in self.last:
+            self.settings = self.last["settings"]
+            self.rev = self.settings["rev"]
+        return self.last
+
+
+def view(owner, phone):
+    return next(d for d in state(owner)["sites"][0]["devices"] if d["id"] == phone.id)
+
+
+def told(owner):
+    return [a["text"] for a in state(owner)["alerts"] if a["type"] == "health"]
+
+
+@pytest.fixture
+def woken(svc, monkeypatch):
+    calls = []
+    monkeypatch.setattr(Service, "_wake_now", staticmethod(calls.append))
+    return calls
+
+
+def test_everything_is_set_up_in_the_owner_app(owner, svc, woken):
+    p = Phone2(owner)
+    at = f"/api/sites/{owner.site}/devices/{p.id}"
+    first = p.beat(found=[{"host": "192.168.0.11", "brand": "CP_PLUS", "channels": 4}])
+    assert first["next_seconds"] == 5 and first["wake"].startswith("https://ntfy.sh/wd") and first["account"] == p.linked["account"]
+    assert view(owner, p)["found"][0]["host"] == "192.168.0.11" and view(owner, p)["public_key"] == "QUJD"
+    for bad in ({"host": "192.168.0.11", "login": "cGxhaW4="}, {"host": "a b", "login": SEALED}, {"host": "192.168.0.11", "login": SEALED, "brand": "X"}):
+        assert owner.post(at + "/recorders", json=bad).status_code == 422
+    rid = owner.post(at + "/recorders", json={"host": "192.168.0.11", "brand": "CP_PLUS", "login": SEALED}).json()["id"]
+    assert view(owner, p)["waiting"] and woken == [first["wake"]]
+    p.beat()
+    assert p.settings["recorders"] == [{"id": rid, "brand": "CP_PLUS", "login": SEALED}]
+    assert SEALED not in owner.get("/api/state").text  # not even the sealed login goes back to a browser
+    assert "settings" not in p.beat(recorders=[{"id": rid, "state": "ok", "channels": [1, 2, 3]}])
+    assert not view(owner, p)["waiting"] and view(owner, p)["recorders"][0]["channels"] == [1, 2, 3]
+    assert owner.post(at + "/cameras", json={"recorder": rid, "channels": [1, 3]}).status_code == 200
+    assert owner.post(at + "/cameras", json={"recorder": rid, "channels": [1]}).status_code == 200  # twice is once
+    assert owner.post(at + "/cameras", json={"recorder": "r0", "channels": [1]}).status_code == 404
+    assert owner.post(at + "/cameras", json={"recorder": rid, "channels": list(range(1, 12))}).status_code == 422
+    p.beat()
+    p.beat()
+    cams = state(owner)["sites"][0]["cameras"]
+    assert [c["online"] for c in cams] == [True, True] and [c["channel"] for c in p.settings["cameras"]] == [1, 3]
+    owner.patch(f"/api/sites/{owner.site}/cameras/{cams[0]['id']}", json={"active": False, "label": "Gate"})
+    assert view(owner, p)["waiting"]
+    p.beat()
+    assert (p.settings["cameras"][0]["on"], p.settings["cameras"][0]["name"]) == (False, "Gate")
+    # The phone can't add or drop cameras, nor change them
+    p.beat(cameras=[{"id": "mine", "name": "Mine", "state": "live"}])
+    assert len(state(owner)["sites"][0]["cameras"]) == 2
+    detect(p.c, camera="mine")
+    assert len(state(owner)["sites"][0]["cameras"]) == 2
+    assert owner.patch(at, json={"watching": False}).status_code == 200
+    p.beat()
+    assert p.settings["watching"] is False
+    # A command runs once
+    cmd = owner.post(at + "/commands", json={"type": "test_detection"}).json()["id"]
+    assert owner.post(at + "/commands", json={"type": "test_detection"}).json()["id"] == cmd
+    assert owner.post(at + "/commands", json={"type": "format"}).status_code == 404
+    assert [c["id"] for c in p.beat()["commands"]] == [cmd]
+    assert p.beat(results=[{"id": cmd, "ok": True, "text": "Passed."}])["commands"] == []
+    assert view(owner, p)["commands"][-1]["status"] == "done"
+    owner.delete(f"{at}/recorders/{rid}")
+    p.beat()
+    assert p.settings["cameras"] == [] and p.settings["recorders"] == [] and state(owner)["sites"][0]["cameras"] == []
+
+
+def test_phone_from_before_hands_over_its_setup(owner, svc, woken):
+    old = link(owner)
+    beat(old, "c1", "c2")
+    cams = state(owner)["sites"][0]["cameras"]
+    owner.patch(f"/api/sites/{owner.site}/cameras/{cams[0]['id']}", json={"label": "Gate", "people": False})
+    device = state(owner)["sites"][0]["devices"][0]["id"]
+    assert owner.post(f"/api/sites/{owner.site}/devices/{device}/commands", json={"type": "search"}).status_code == 409  # old app
+    local = {"recorders": [{"id": "k1", "brand": "CP_PLUS", "host": "192.168.0.11"}], "cameras": [{"id": f"c{n}", "recorder": "k1", "channel": n, "name": f"Camera c{n}"} for n in (1, 2)]}
+    r = old.post("/v1/heartbeat", json={"api": 2, "rev": 0, "public_key": "QUJD", "local": local, "cameras": [{"id": "c1", "name": "Camera c1", "state": "live"}]}).json()
+    assert [(c["id"], c["name"], c["people"]) for c in r["settings"]["cameras"]] == [("c1", "Gate", False), ("c2", "Camera c2", True)]
+    assert "login" not in r["settings"]["recorders"][0]  # the phone keeps the one it has
+    assert len(state(owner)["sites"][0]["cameras"]) == 2
+
+
+def test_replace_and_unlink_version_2(owner, svc, woken):
+    a = Phone2(owner)
+    at = f"/api/sites/{owner.site}/devices/{a.id}"
+    rid = owner.post(at + "/recorders", json={"host": "192.168.0.11", "login": SEALED}).json()["id"]
+    owner.post(at + "/cameras", json={"recorder": rid, "channels": [2]})
+    cam = state(owner)["sites"][0]["cameras"][0]["id"]
+    owner.patch(f"/api/sites/{owner.site}/cameras/{cam}", json={"label": "Gate"})
+    a.beat()
+    b = Phone2(owner, replaces=a.id, key="QkJC")
+    b.live = False
+    b.beat()
+    assert b.settings["cameras"][0]["name"] == "Gate" and "login" not in b.settings["recorders"][0]
+    assert view(owner, b)["recorders"][0]["needs_login"] is True
+    a.beat()  # still watches
+    owner.post(f"/api/sites/{owner.site}/devices/{b.id}/recorders", json={"id": rid, "host": "192.168.0.11", "login": SEALED})
+    b.beat()
+    b.live = True
+    b.beat()
+    r = a.c.post("/v1/heartbeat", json={"api": 2})
+    assert (r.status_code, r.json()["reason"]) == (401, "replaced")
+    cams = state(owner)["sites"][0]["cameras"]
+    assert len(cams) == 1 and cams[0]["label"] == "Gate" and cams[0]["online"] and not cams[0]["lost"]
+    b.beat()
+    assert len(b.settings["cameras"]) == 1
+    # Stolen: unlinked. The next phone starts with the same recorder and camera and needs only the login
+    owner.delete(f"/api/sites/{owner.site}/devices/{b.id}")
+    r = b.c.post("/v1/heartbeat", json={"api": 2})
+    assert (r.status_code, r.json()["reason"]) == (401, "unlinked")
+    c = Phone2(owner)
+    c.beat()
+    assert [x["name"] for x in c.settings["cameras"]] == ["Gate"] and view(owner, c)["recorders"][0]["needs_login"]
+    c.beat()
+    cams = state(owner)["sites"][0]["cameras"]
+    assert len(cams) == 1 and not cams[0]["lost"] and cams[0]["online"]
+    # The app is installed anew on it: another key, so the login is asked again
+    owner.post(f"/api/sites/{owner.site}/devices/{c.id}/recorders", json={"id": rid, "host": "192.168.0.11", "login": SEALED})
+    assert not view(owner, c)["recorders"][0]["needs_login"]
+    c.beat(public_key="Q0ND")
+    assert view(owner, c)["recorders"][0]["needs_login"]
+
+
+def test_early_warnings(owner, svc, woken):
+    contact(owner)
+    p = Phone2(owner)
+    power = {"key": "power", "level": "bad", "text": "The charger is unplugged. Battery 84%."}
+    heat = {"key": "heat", "level": "warn", "text": "The phone is warm, 44 degrees."}
+    p.beat(problems=[power, heat])
+    p.beat(problems=[{**power, "text": "The charger is unplugged. Battery 80%."}, heat])
+    assert sorted(told(owner)) == sorted([power["text"], heat["text"]])  # once each
+    alerts = {a["text"]: a for a in state(owner)["alerts"]}
+    assert alerts[power["text"]]["messages"] and not alerts[heat["text"]]["messages"]  # a warning stays in the app
+    assert [x["key"] for x in view(owner, p)["problems"]] == ["power", "heat"]
+    p.beat(problems=[{**heat, "level": "bad", "text": "The phone is hot."}])
+    assert "The phone is hot." in told(owner) and "Solved: The charger is unplugged. Battery 80%." in told(owner)
+    for _ in range(6):
+        p.beat(problems=[power])
+        p.beat()
+    texts = [t for t in told(owner) if t.startswith("The charger is unplugged.")]
+    assert len(texts) == 3 and sum("comes and goes" in t for t in texts) == 1
+    assert len([t for t in told(owner) if t.startswith("Solved: The charger")]) == 3
+    p.beat(stopped_for=900)
+    assert "The app on realme was not running for 15 minutes. It runs again now." in told(owner)
+
+
+def test_silent_version_2_phone(owner, svc, woken):
+    p = Phone2(owner)
+    now = time.time()
+    p.beat(problems=[{"key": "power", "level": "bad", "text": "No charger power."}])
+    svc.find_silent(now + 1100)
+    assert not any("No word" in t for t in told(owner))
+    svc.find_silent(now + 1240)
+    svc.find_silent(now + 1900)
+    lost = [t for t in told(owner) if "No word" in t]
+    assert len(lost) == 1 and lost[0].startswith("No word from realme for 20 minutes") and lost[0].endswith("No charger power.")
+    p.beat(stopped_for=0)
+    assert any("Only the connection was away" in t for t in told(owner))
+    p.beat(going_off=True)
+    svc.find_silent(now + 9000)
+    assert len([t for t in told(owner) if "No word" in t]) == 1 and any("being switched off" in t for t in told(owner))
+    assert not view(owner, p)["online"]
+    # Without changes it reports by the clock
+    svc.store.put("device", {**svc.store.get("device", p.id), "busy_until": 0})
+    assert 30 <= p.beat()["next_seconds"] <= 600
+
+
+def test_codes_before_a_recorder_login_or_the_end_of_the_watch(svc, live, woken):
+    mail, sms = live
+    c = join(svc, live)
+    p = Phone2(c)
+    later(svc, c)
+    at = f"/api/sites/{c.site}/devices/{p.id}"
+    assert c.post(at + "/recorders", json={"host": "10.0.0.2", "login": SEALED}).json()["need"] == "verify"
+    assert c.patch(at, json={"watching": False}).json()["need"] == "verify"
+    assert c.patch(at, json={"watching": True}).status_code == 200
+    assert c.post(at + "/commands", json={"type": "search"}).status_code == 200

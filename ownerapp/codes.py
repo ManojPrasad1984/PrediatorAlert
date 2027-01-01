@@ -10,7 +10,6 @@ ticket, types the codes, and then repeats its request with the ticket. We keep o
 from __future__ import annotations
 
 import base64
-import hashlib
 import hmac
 import json
 import logging
@@ -25,6 +24,7 @@ from datetime import datetime, timezone
 from typing import Protocol
 
 from ownerapp.channels import Channel, Outgoing
+from ownerapp.common import Problem, digest
 from ownerapp.settings import Settings
 from ownerapp.store import Store
 
@@ -34,19 +34,6 @@ CODE_SECONDS = 600
 MAX_TRIES = 5  # wrong codes per challenge; a new sending gives five more
 MAX_SENDS = 3  # per challenge
 PER_HOUR = {True: 10, False: 4}  # codes to one address: after a right password or in a session, and without either
-
-
-class Problem(Exception):
-    """Something the person can put right. The text is shown to them."""
-
-    def __init__(self, text: str, status: int = 422, **extra):
-        super().__init__(text)
-        self.status = status
-        self.extra = extra  # goes into the answer, for the app to act on
-
-
-def digest(text: str) -> str:
-    return hashlib.sha256(text.encode()).hexdigest()
 
 
 def recovery_hash(typed: str) -> str:

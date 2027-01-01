@@ -67,6 +67,7 @@ api.call = async (method, path, body, ticket) => {
 }
 const get = p => api.call('GET', p), post = (p, b) => api.call('POST', p, b)
 
+let phoneId = '', nearAt = 0
 let made, C, S, siteId = store.get('site'), filter = 'all', older = [], noMore = false, seenAlarms = new Set(), installer = null, pushOn = false
 const site = () => S.sites.find(s => s.id === siteId) || S.sites[0]
 const plan = () => C.plans.find(p => p.id === S.account.plan) || C.plans[0]
@@ -86,13 +87,13 @@ async function refresh() {
 const NAV = [['home', 'Home', 'home'], ['alerts', 'Alerts', 'bell'], ['cameras', 'Cameras', 'cam'], ['people', 'People', 'people'], ['plan', 'Plan', 'plan', 1], ['settings', 'Settings', 'gear']]
 
 function draw() {
-  const page = route().startsWith('alert-') ? 'alerts' : NAV.some(n => n[0] === route()) ? route() : 'home'
+  const page = route() === 'phone' && site()?.devices.length ? 'phone' : route().startsWith('alert-') ? 'alerts' : NAV.some(n => n[0] === route()) ? route() : 'home'
   const waiting = S.alerts.filter(a => a.status === 'open' && a.type === 'detection').length
-  document.title = `${waiting ? `(${waiting}) ` : ''}${NAV.find(n => n[0] === page)[1]} · ${C.product}`
+  document.title = `${waiting ? `(${waiting}) ` : ''}${NAV.find(n => n[0] === page)?.[1] || 'Site phone'} · ${C.product}`
   const focus = document.activeElement?.dataset?.key, scroll = $('.wide-scroll')?.scrollLeft
   $('#app').innerHTML = h`<div class="shell"><main id="main">${PAGES[page]()}</main>
     <nav aria-label="Main"><div class="brand logo"><img src="${api.icon || '/icon.svg'}" alt="">${C.product}</div>
-    ${NAV.map(([id, name, ic, wide]) => h`<a href="#${id}" class="${wide ? 'wideonly' : id === 'settings' && page === 'plan' ? 'near' : ''}" ${id === page ? raw('aria-current="page"') : ''}>${icon(ic)}${name}${id === 'alerts' && waiting ? h`<span class="count" aria-label="${waiting} waiting">${waiting}</span>` : ''}</a>`)}
+    ${NAV.map(([id, name, ic, wide]) => h`<a href="#${id}" class="${wide ? 'wideonly' : id === 'settings' && (page === 'plan' || page === 'phone') ? 'near' : ''}" ${id === page ? raw('aria-current="page"') : ''}>${icon(ic)}${name}${id === 'alerts' && waiting ? h`<span class="count" aria-label="${waiting} waiting">${waiting}</span>` : ''}</a>`)}
     </nav></div>`
   if (focus) $(`[data-key="${CSS.escape(focus)}"]`)?.focus({ preventScroll: true })
   if (scroll) $('.wide-scroll').scrollLeft = scroll
@@ -100,13 +101,18 @@ function draw() {
 
 const siteChips = () => S.sites.length > 1 && h`<div class="sites wide-scroll" role="group" aria-label="Site">${S.sites.map(s => h`<button class="chip" data-do="site" data-id="${s.id}" data-key="site-${s.id}" aria-pressed="${s.id === site().id}">${s.name}</button>`)}</div>`
 
+const STATE = { new: ['idle', 'Waiting for the site phone'], connecting: ['idle', 'Connecting'], refused: ['bad', 'Recorder refuses the login'], no_camera: ['bad', 'No camera on this channel'], needs_tap: ['bad', 'Needs one tap on the site phone'] }
 /** What a camera is doing, in the person's words. */
 function camState(c) {
   if (c.lost) return ['bad', 'No phone watches it']
+  const d = S.sites.flatMap(s => s.devices).find(d => c.id.startsWith(d.id + '-'))
+  if (d?.api === 2 && !d.watching) return ['idle', 'The watch is stopped']
   if (!c.active) return ['idle', c.over_plan ? 'Off, over your plan' : 'Off']
   if (!c.on) return ['idle', 'Off on the site phone']
   if (!c.phone_online) return ['bad', 'Site phone is silent']
+  if (STATE[c.state]) return STATE[c.state]
   if (!c.online) return ['bad', 'No picture from camera']
+  if (c.behind) return ['', 'Watching, but slowly']
   return ['', c.start !== c.end ? `Alerts ${said(c.start)} to ${said(c.end)}` : 'Watching']
 }
 const shot = (s, c, btn = true) => {
@@ -119,7 +125,7 @@ function setup(s) {
   const steps = [
     ['Name your site', s, 'add-site', 'Name it', 'Your resort, house or truck yard.'],
     ['Link the phone that stays at the site', s?.devices.length, 'link', 'Link it', 'Any spare Android phone on a charger, on the same Wi-Fi as the cameras.'],
-    ['Find your cameras', s?.cameras.length, null, '', 'Do this in the site app. They then appear here by themselves.'],
+    ['Choose your cameras', s?.cameras.length, s?.devices.some(d => d.api === 2) ? 'open-phone' : null, 'Choose', s?.devices.some(d => d.api === 2) ? 'The site phone has looked for recorders on its Wi-Fi.' : 'Do this in the site app. They then appear here by themselves.'],
     ['Say who is alerted', s?.contacts.length, 'person', 'Add a person', 'By call, WhatsApp or SMS, in the order you choose.'],
     ['Send a test alert', S.alerts.some(a => a.test), 'test', 'Send test', 'See what you and your people will get.'],
   ]
@@ -134,9 +140,10 @@ const PAGES = {
     if (!s) return h`<div class="band dark" style="min-height:100%"><h1>Welcome, ${S.account.name.split(' ')[0]}</h1><p class="soft" style="margin-top:10px">Five steps, about ten minutes. You can stop and carry on later.</p>${setup()}</div>`
     const open = S.alerts.filter(a => a.status === 'open' && a.type === 'detection')
     const silent = s.devices.filter(d => !d.online), on = s.cameras.filter(c => camState(c)[0] === ''), bad = s.cameras.filter(c => camState(c)[0] === 'bad')
-    const head = !s.devices.length ? s.cameras.length ? 'Nobody is watching' : 'Nobody is watching yet' : silent.length ? 'The site phone is silent' : !s.cameras.length ? 'Phone linked, no cameras yet'
+    const stopped = s.devices.length && s.devices.every(d => d.api === 2 && !d.watching), trouble = s.devices.flatMap(d => d.online ? (d.problems || []).map(p => ({ ...p, d })) : [])
+    const head = stopped ? 'The watch is stopped' : !s.devices.length ? s.cameras.length ? 'Nobody is watching' : 'Nobody is watching yet' : silent.length ? 'The site phone is silent' : !s.cameras.length ? 'Phone linked, no cameras yet'
       : !on.length ? 'No camera is watching' : `${n1(on.length, 'camera')} ${on.length === 1 ? 'is' : 'are'} watching`
-    const under = silent.length ? `No word from ${silent[0].name} since ${ago(silent[0].last_seen)}. Check its charger and the site's internet. Alerts can't reach you until it is back.`
+    const under = stopped ? 'You stopped it. Nobody is told what happens there. Start it again under Site phone.' : silent.length ? `No word from ${silent[0].name} since ${ago(silent[0].last_seen)}. Check its charger and the site's internet. Alerts can't reach you until it is back.`
       : bad.some(c => c.lost) ? `${bad.filter(c => c.lost).map(c => c.label).join(', ')}: no phone watches ${bad.filter(c => c.lost).length === 1 ? 'it' : 'them'} now. Add the camera in the site app. Its settings are kept.`
       : bad.length ? `${bad.map(c => c.label).join(', ')}: no picture. Check the camera's power and cable.` : s.paused_until ? '' : open.length ? '' : s.devices.length ? `All quiet at ${s.name}.` : `Set up ${s.name} below.`
     const recent = S.alerts.filter(a => a.site === s.id).slice(0, 5)
@@ -148,7 +155,8 @@ const PAGES = {
       <div class="band dark">${siteChips()}<div class="hero"><div><h1>${head}</h1>${under ? h`<p class="soft" style="margin-top:10px;max-width:56ch">${under}</p>` : ''}
         ${s.paused_until ? h`<p class="note" style="margin-top:14px">Alerts are paused until ${clock(s.paused_until, s.timezone)}. Sightings are saved, but nobody is told. <button class="link" data-do="pause" data-min="0">End the pause</button></p>` : ''}</div>
         <div class="row actions">${s.devices.length ? h`${s.paused_until ? '' : h`<button class="btn quiet" data-do="pause-sheet" data-key="pause">Pause alerts</button>`}<button class="btn quiet" data-do="test" data-key="test">Send test alert</button>` : ''}</div></div>
-        ${s.devices.length ? h`<p class="facts" style="margin-top:18px"><span>Last report <b>${ago(last)}</b></span>${s.devices.map(d => d.battery != null && h`<span>${d.name} <b>${d.battery}%${d.charging === false ? ', not charging' : d.charging ? ', charging' : ''}</b></span>`)}<span>Alarm on <b>${S.push_devices ? n1(S.push_devices, 'phone') : 'no phone yet'}</b></span></p>` : ''}
+        ${s.devices.length ? h`<p class="facts" style="margin-top:18px"><span>Last report <b>${ago(last)}</b></span><span><a href="#phone">Site phone</a></span>${s.devices.map(d => d.battery != null && h`<span>${d.name} <b>${d.battery}%${d.charging === false ? ', not charging' : d.charging ? ', charging' : ''}</b></span>`)}<span>Alarm on <b>${S.push_devices ? n1(S.push_devices, 'phone') : 'no phone yet'}</b></span></p>` : ''}
+        ${trouble.map(p => h`<p class="note ${p.level === 'bad' ? 'fire' : ''}" style="margin-top:14px"><b>${p.level === 'bad' ? 'Needs help' : 'Early warning'}, ${p.d.name}:</b> ${p.text} <a href="#phone">See the phone</a></p>`)}
         ${setup(s)}
         ${s.cameras.length ? h`<div class="wall" style="--n:${s.cameras.length < 5 ? s.cameras.length : [5, 6, 9].includes(s.cameras.length) ? 3 : 4}">${s.cameras.map(c => shot(s, c))}</div>` : ''}</div>
       <div class="band">${!S.push_devices && s.devices.length ? h`<div class="note row" style="margin-bottom:28px"><div style="flex:1 1 240px"><h3>Let this phone ring</h3><p class="small">The app alarm is free and comes first.</p></div><button class="btn small" data-do="push-on" data-key="push">Switch on alarms</button></div>` : ''}
@@ -163,7 +171,7 @@ const PAGES = {
     return h`<div class="band"><div class="title"><div><h1>Alerts</h1><p class="soft" style="margin-top:6px">Kept for ${C.retention} days. Your answers show us which alerts were wrong.</p></div></div>
       <div class="filters wide-scroll" role="group" aria-label="Show">${Object.entries(kinds).map(([k, [name]]) => h`<button class="chip" data-do="filter" data-id="${k}" data-key="f-${k}" aria-pressed="${filter === k}">${name}</button>`)}</div>
       ${Object.entries(days).map(([d, list]) => h`<h2 class="day">${d}</h2><ul class="list">${list.map(row)}</ul>`)}
-      ${rows.length ? '' : h`<div class="empty" style="margin-top:20px"><h3>${filter === 'all' ? 'No alerts yet' : 'Nothing here'}</h3><p class="soft">${filter === 'all' ? 'When a camera sees an animal or a person, it appears here.' : 'Choose another filter above.'}</p></div>`}
+      ${rows.length ? '' : h`<div class="empty" style="margin-top:20px"><h3>${filter === 'all' ? 'No alerts yet' : 'Nothing here'}</h3><p class="soft">${filter === 'all' ? 'When a camera sees a person or an animal, it appears here.' : 'Choose another filter above.'}</p></div>`}
       ${S.alerts.length >= 40 && !noMore ? h`<p style="margin-top:20px"><button class="btn quiet" data-do="more">Show older alerts</button></p>` : ''}</div>`
   },
 
@@ -172,7 +180,7 @@ const PAGES = {
     if (!s) return needSite('Cameras')
     return h`<div class="band">${siteChips()}<div class="title"><div><h1>Cameras</h1><p class="soft" style="margin-top:6px">Switch a camera off to stop its alerts at once. ${used} of ${p.cameras} active cameras used in ${p.name}.</p></div><button class="btn quiet" data-do="${s.devices.length ? 'how-camera' : 'link'}" data-key="addcam">${s.devices.length ? 'Add a camera' : 'Link the site phone'}</button></div>
       ${s.cameras.length ? h`<div class="cams">${s.cameras.map(c => {
-        const kinds = c.animals && c.people ? 'Animals and people' : c.animals ? 'Animals only' : 'People only'
+        const kinds = c.animals && c.people ? 'People and animals' : c.animals ? 'Animals only' : 'People only'
         return h`<article class="cam">${shot(s, c)}<div class="head"><h3>${c.label}</h3><input type="checkbox" class="switch" role="switch" ${c.active ? raw('checked') : ''} data-change="active" data-id="${c.id}" data-key="sw-${c.id}" aria-label="Alerts from ${c.label}"></div>
           <p class="small soft">${c.active ? `${kinds}, ${c.start === c.end ? 'all day' : `${said(c.start)} to ${said(c.end)}`}` : 'No alerts from this camera'}${c.muted ? `. ${n1(c.muted, 'sighting')} held back` : ''}</p>
           <button class="link" data-do="camera" data-id="${c.id}" data-key="set-${c.id}">Change what it alerts for</button></article>`
@@ -201,6 +209,39 @@ const PAGES = {
       <p class="small soft" style="margin-top:18px;max-width:64ch">A full alert is one call, one WhatsApp and one SMS to one person. We never hold back an alert because the month's number is used up.</p></div>`
   },
 
+  phone() {
+    const s = site(), d = s.devices.find(x => x.id === phoneId) || s.devices[0], two = d.api === 2
+    phoneId = d.id
+    const b = (act, text, id = '', more = '') => h`<button class="btn small quiet" data-do="${act}" data-id="${id}" data-key="${act}${id}${more}">${text}</button>`
+    const line = (title, text, ...btns) => h`<div><div><h3>${title}</h3>${text ? h`<p class="small soft">${text}</p>` : ''}</div><div class="row">${btns}</div></div>`
+    const fact = (name, value, bad) => value == null || value === '' ? '' : h`<div class="fact ${bad ? 'bad' : ''}"><small>${name}</small><b>${value}</b></div>`
+    const has = k => (d.problems || []).some(p => p.key.startsWith(k)), mine = s.cameras.filter(c => c.id.startsWith(d.id + '-')), on = mine.filter(c => camState(c)[0] === '').length
+    const facts = h`<div class="factgrid">${fact('Last contact', ago(d.last_seen), !d.online)}${fact('Charger', d.charging == null ? null : d.charging ? 'Connected' : 'Not connected', d.charging === false)}${fact('Battery', d.battery == null ? null : d.battery + '%', has('battery'))}${fact('Temperature', d.temp_c ? Math.round(d.temp_c) + ' °C' : null, has('heat'))}
+      ${fact('Internet', { wifi: 'Wi-Fi', mobile: 'Mobile data', other: 'Cable' }[d.network], has('network'))}${fact('Wi-Fi signal', d.wifi_dbm == null ? null : d.wifi_dbm > -60 ? 'Strong' : d.wifi_dbm > -70 ? 'Good' : d.wifi_dbm > -78 ? 'Weak' : 'Very weak', has('wifi'))}${fact('Free storage', d.free_mb == null ? null : d.free_mb > 1000 ? (d.free_mb / 1000).toFixed(1) + ' GB' : d.free_mb + ' MB', has('storage'))}
+      ${fact('Running for', d.since_start == null ? null : d.since_start < 3600 ? `${Math.round(d.since_start / 60)} min` : d.since_start < 172800 ? n1(Math.round(d.since_start / 3600), 'hour') : n1(Math.round(d.since_start / 86400), 'day'))}${fact('Cameras', two ? `${on} of ${mine.length} watching` : null)}${fact('App version', d.version)}${fact('Phone', d.phone?.model)}${fact('Locked for the watchman', d.locked == null ? null : d.locked ? 'Yes' : 'No')}</div>`
+    const head = h`${siteChips()}${s.devices.length > 1 ? h`<div class="filters wide-scroll" role="group" aria-label="Site phone">${s.devices.map(x => h`<button class="chip" data-do="pick-phone" data-id="${x.id}" data-key="ph-${x.id}" aria-pressed="${x.id === d.id}">${x.name}</button>`)}</div>` : ''}
+      <div class="title"><div><h1>${d.name}</h1><p class="soft" style="margin-top:6px">${!d.online ? `Silent since ${ago(d.last_seen)}. Check its charger and the site's internet.` : two && !d.watching ? 'The watch is stopped.' : two ? 'Working. Nothing can be changed on the phone itself, only here.' : 'Working.'}</p></div></div>
+      ${(d.problems || []).map(p => h`<p class="note ${p.level === 'bad' ? 'fire' : ''}" style="margin-bottom:12px"><b>${p.level === 'bad' ? 'Needs help' : 'Early warning'}:</b> ${p.text}${p.since ? ` Since ${clock(p.since, s.timezone)}.` : ''}</p>`)}`
+    const manage = h`<section class="set"><h2>This phone</h2>${line('Name', d.name, b('rename-phone', 'Rename', d.id))}${d.replaces ? '' : line('Change the phone', 'A new phone takes over the cameras and settings.', b('replace', 'Replace', d.id))}${line('Lost or stolen', 'Its access ends at once.', b('unlink', 'Unlink', d.id))}</section>`
+    if (!two) return h`<div class="band">${head}<p class="note" style="margin-bottom:22px"><b>Older site app.</b> Install the new version on this phone. Its cameras stay, and from then on everything is set here and nothing on the phone.</p>${facts}${manage}</div>`
+    const used = new Set(d.recorders.map(r => r.host.split(':')[0])), found = d.found.filter(f => !used.has(f.host)), last = [...d.commands].reverse(), asked = t => last.some(c => c.type === t && c.status === 'waiting')
+    const said = { '': 'Waiting for the phone', ok: 'Connected', checking: 'Connecting', refused: 'Refused the login. To protect the recorder, the phone does not try again by itself.', unreachable: 'No answer. Check its power and network cable.', no_cameras: 'Connected, but no cameras found', no_login: 'Needs its login' }
+    return h`<div class="band">${head}${d.waiting ? h`<p class="note" style="margin-bottom:12px" role="status"><b>Waiting for the phone</b> to take over your last change. ${d.online ? 'Usually seconds, at most ten minutes.' : 'It does so when it is back.'}</p>` : ''}${d.error ? h`<p class="note fire" style="margin-bottom:12px"><b>The phone could not apply this:</b> ${d.error}</p>` : ''}${facts}
+      <section class="set"><h2>Recorder and cameras</h2>
+        ${d.recorders.map(r => { const n = mine.filter(c => c.recorder === r.id).length, bad = r.needs_login || ['refused', 'no_login'].includes(r.state); return line(`${BRAND[r.brand] || 'Recorder'}${r.host ? `, ${r.host}` : ''}`, `${r.needs_login ? 'Type its login once more. It was sealed for the earlier phone.' : said[r.state] || r.state}${n ? ` ${n1(n, 'camera')} chosen.` : ''}`, r.state === 'ok' && b('choose-cameras', 'Choose cameras', r.id), r.state === 'refused' && !r.needs_login && b('run', 'Try once more', 'retry_login', r.id), b('recorder', bad ? 'Type the login' : 'Change login', r.id), b('remove-recorder', 'Remove', r.id)) })}
+        ${found.map(f => line(`Found: ${BRAND[f.brand] || 'recorder or camera'}`, `${f.host}${f.name ? `, ${f.name}` : ''}${f.channels ? `, ${n1(f.channels, 'channel')}` : ''}`, b('recorder-found', 'Use this', f.host)))}
+        ${line(d.recorders.length ? 'Another recorder or camera' : found.length ? 'Not in this list?' : 'No recorder found yet', asked('search') ? 'The phone is looking on its Wi-Fi.' : 'The site phone must be on the same Wi-Fi as the recorder.', b('run', asked('search') ? 'Looking…' : 'Search', 'search'), b('recorder', 'Type the address'))}
+        ${mine.some(c => c.recorder === '') ? '' : line("The phone's own camera", 'Use it as one more camera.', b('own-camera', 'Use it'))}</section>
+      <section class="set"><h2>Check it</h2>
+        ${line('Detection', 'The phone looks at a test photo of a tiger.', b('run', asked('test_detection') ? 'Running…' : 'Test', 'test_detection'))}
+        ${line('New photos', 'One fresh picture from every camera.', b('run', asked('photo') ? 'Asked…' : 'Get photos', 'photo'))}
+        ${line('Load test', 'Shows how many cameras this phone can handle. Nobody is watching for up to 15 minutes.', asked('load_test') ? b('run', 'Stop it', 'stop_load_test') : b('load-test', 'Start'))}
+        ${last.filter(c => c.status !== 'waiting').slice(0, 3).map(c => h`<p class="small ${c.status === 'failed' ? 'err' : 'soft'}">${JOB[c.type] || c.type}, ${ago(c.at)}: ${c.text || (c.status === 'done' ? 'Done.' : 'Did not work.')}</p>`)}</section>
+      <section class="set"><h2>Watching</h2>
+        ${line(d.watching ? 'The watch is on' : 'The watch is stopped', d.watching ? 'For a short break, rather pause the alerts on Home.' : 'No camera is checked.', b(d.watching ? 'watch-stop' : 'watch-start', d.watching ? 'Stop the watch' : 'Start the watch', d.id))}
+        ${line('Alarm at the site', d.alarm_here ? 'The site phone also rings loudly.' : 'The site phone stays quiet. Only you and your people are told.', b('alarm-here', d.alarm_here ? 'Switch off' : 'Switch on', d.id))}</section>${manage}</div>`
+  },
+
   settings() {
     const s = site(), ios = /iPhone|iPad/.test(navigator.userAgent) && !matchMedia('(display-mode: standalone)').matches
     const line = (title, text, ...btns) => h`<div><div><h3>${title}</h3>${text ? h`<p class="small soft">${text}</p>` : ''}</div><div class="row">${btns}</div></div>`
@@ -211,7 +252,7 @@ const PAGES = {
         ${line('Alarm sound', 'Hear how loud it is.', b('sound', 'Play it'))}
         ${installer ? line('Install the app', 'Puts it on your home screen.', b('install', 'Install')) : ''}</section>
       ${s ? h`<section class="set"><h2>${s.name}</h2>
-        ${s.devices.map(d => line(d.name, d.replaces ? `Taking over from ${s.devices.find(x => x.id === d.replaces)?.name || 'the old phone'}. It starts when its first camera works. Until then the old phone keeps watching.` : `${d.online ? 'Site phone, working' : 'Site phone, silent'}. Last report ${ago(d.last_seen)}.${d.battery != null ? ` Battery ${d.battery}%.` : ''}${d.temp_c ? ` ${Math.round(d.temp_c)} °C.` : ''}`, d.replaces ? '' : b('replace', 'Replace', d.id), b('unlink', 'Unlink', d.id)))}
+        ${s.devices.map(d => line(d.name, d.replaces ? `Taking over from ${s.devices.find(x => x.id === d.replaces)?.name || 'the old phone'}. It starts when its first camera works. Until then the old phone keeps watching.` : `${d.online ? 'Site phone, working' : 'Site phone, silent'}. Last report ${ago(d.last_seen)}.${d.battery != null ? ` Battery ${d.battery}%.` : ''}${d.temp_c ? ` ${Math.round(d.temp_c)} °C.` : ''}`, b('open-phone', 'Open', d.id)))}
         ${line(s.devices.length ? 'Another site phone' : 'Site phone', s.devices.length ? 'One phone can watch about ten cameras. Add a second for more.' : 'The phone that stays at the site and watches the cameras.', b('link', 'Link a phone'))}
         ${line('Name of the site', s.name, b('rename-site', 'Rename'))}
         ${line('Remove this site', 'Deletes its cameras, people and alerts.', b('delete-site', 'Remove'))}</section>` : ''}
@@ -231,6 +272,7 @@ const PAGES = {
 const proof = k => S.account[k + '_ok'] ? C.codes[k] ? 'Confirmed. It gets a code for every security step.' : 'Confirmed.' : !C.codes[k] ? `Test mode: codes by ${KIND[k]} are not connected yet, so none are asked.` : 'Not confirmed yet.'
 const needSite = title => h`<div class="band"><h1>${title}</h1><div class="empty" style="margin-top:22px"><h3>Name your site first</h3><p class="soft">Your resort, house or truck yard.</p><button class="btn" data-do="add-site">Name it</button></div></div>`
 
+const BRAND = { CP_PLUS: 'CP PLUS recorder', HIKVISION: 'Hikvision recorder', OTHER: 'Camera or recorder' }, JOB = { search: 'Search', list_channels: 'Camera list', retry_login: 'Login', test_detection: 'Detection test', test_alert: 'Test alert', load_test: 'Load test', stop_load_test: 'Load test stopped', photo: 'Photos' }
 const STATUS = { open: ['Waiting', 'fire'], unanswered: ['Nobody answered', 'fire'], confirmed: ['Real', 'good'], false: ['False alarm', ''], paused: ['During a pause', ''], info: ['Message', ''] }
 const badge = a => { const [t, c] = a.late && a.status === 'info' ? ['Arrived late', 'fire'] : STATUS[a.status]; return h`<span class="badge ${c}">${t}</span>` }
 const row = a => h`<li><a class="item" href="#${a.id}" data-key="r-${a.id}">${a.photos ? h`<img class="thumb" src="${api.photo(a, 0)}" alt="" loading="lazy">` : h`<span class="thumb">${icon(a.type === 'health' ? 'msg' : 'cam')}</span>`}
@@ -310,8 +352,8 @@ function cameraSheet(id) {
   if (!c) return
   const some = c.start !== c.end
   ask(c.label, h`<div style="border-radius:14px;overflow:hidden">${shot(s, c, false)}</div>
-    ${field('label', 'Name', `required maxlength="100" value="${val(c.label)}"`, c.label === c.name ? 'Such as Main gate. Your people see it in every alert.' : `On the site phone: ${c.name}`)}
-    <fieldset><legend>Alert for</legend><div class="picks"><label><input type="checkbox" name="kinds" value="animals" ${c.animals ? raw('checked') : ''}>Animals</label><label><input type="checkbox" name="kinds" value="people" ${c.people ? raw('checked') : ''}>People</label></div><small>The site phone must watch for them too.</small></fieldset>
+    ${field('label', 'Name', `required maxlength="100" value="${val(c.label)}"`, c.label === c.name ? 'Such as Main gate. Your people see it in every alert.' : c.recorder == null ? `On the site phone: ${c.name}` : 'Your people see it in every alert.')}
+    <fieldset><legend>Alert for</legend><div class="picks"><label><input type="checkbox" name="kinds" value="people" ${c.people ? raw('checked') : ''}>People</label><label><input type="checkbox" name="kinds" value="animals" ${c.animals ? raw('checked') : ''}>Wild animals</label></div>${c.recorder == null ? h`<small>The site phone must watch for them too.</small>` : ''}</fieldset>
     <fieldset><legend>When</legend><div class="picks"><label><input type="radio" name="when" value="all" ${some ? '' : raw('checked')}>All day</label><label><input type="radio" name="when" value="some" ${some ? raw('checked') : ''}>Only some hours</label></div>
     <div class="pair" id="hours" ${some ? '' : raw('hidden')} style="margin-top:6px">${field('start', 'From', `type="time" value="${hhmm(some ? c.start : 1140)}"`)}${field('end', 'Until', `type="time" value="${hhmm(some ? c.end : 360)}"`)}</div></fieldset>`,
   'Save', v => {
@@ -319,6 +361,27 @@ function cameraSheet(id) {
     if (!all && (!v.start || !v.end || v.start === v.end)) throw new Error('Choose two different times.')
     return api.call('PATCH', `/sites/${s.id}/cameras/${c.id}`, { label: v.label, animals: kinds.includes('animals'), people: kinds.includes('people'), start: all ? 0 : mins(v.start), end: all ? 0 : mins(v.end) })
   }, { after: h`<button class="link" data-do="remove-camera" data-id="${c.id}">Remove from this list</button>` })
+}
+
+const dev = () => site().devices.find(d => d.id === phoneId) || site().devices[0], at = () => `/sites/${site().id}/devices/${dev().id}`
+/** Only the site phone can open this: it holds the other half of the key. The address inside keeps anyone from sending the password elsewhere. */
+async function seal(key, what) {
+  const text = new TextEncoder().encode(JSON.stringify(what))
+  if (text.length > 190) throw new Error('User name and password are too long together.')
+  const pub = await crypto.subtle.importKey('spki', Uint8Array.from(atob(key), c => c.charCodeAt(0)), { name: 'RSA-OAEP', hash: 'SHA-256' }, false, ['encrypt'])
+  return btoa(String.fromCharCode(...new Uint8Array(await crypto.subtle.encrypt({ name: 'RSA-OAEP' }, pub, text))))
+}
+function recorderSheet(id, host = '') {
+  const d = dev(), r = d.recorders.find(r => r.id === id), f = d.found.find(f => f.host === host), brand = r?.brand ?? f?.brand ?? 'CP_PLUS'
+  if (!d.public_key) throw new Error('The phone has not reported yet. Try again in a moment.')
+  ask(r ? 'Login of the recorder' : 'Add a recorder or camera', h`${field('host', 'Address', `required maxlength="80" autocomplete="off" autocapitalize="none" inputmode="url" placeholder="192.168.0.11" value="${val(r?.host || host)}"`, 'Its number on the site’s Wi-Fi.')}
+    <label class="f" for="f-brand">Brand<select id="f-brand" name="brand">${Object.entries({ CP_PLUS: 'CP PLUS or Dahua', HIKVISION: 'Hikvision', OTHER: 'Other' }).map(([k, n]) => h`<option value="${k}" ${k === brand ? raw('selected') : ''}>${n}</option>`)}</select></label>
+    <div id="f-other" ${brand === 'OTHER' ? '' : raw('hidden')}>${field('path', 'Video path', 'maxlength="80" autocomplete="off" autocapitalize="none" placeholder="/stream1"', 'From the camera’s manual, the part after the address.')}</div>
+    ${field('user', 'User name', 'required maxlength="60" autocomplete="off" autocapitalize="none" value="admin"')}${field('password', 'Password', 'type="password" required maxlength="100" autocomplete="off"', 'Of the recorder, not of this app.')}
+    <p class="small soft">The password is locked in this browser so that only your site phone can open it. We can’t read it. The phone tries it once, because recorders lock after wrong tries.</p>`, 'Save', async v => {
+    const addr = v.host.trim().replace(/^\w+:\/\//, '').replace(/\/.*$/, '')
+    await post(`${at()}/recorders`, { id: r?.id || '', host: addr, brand: v.brand, login: await (api.seal || seal)(d.public_key, { host: addr, user: v.user, password: v.password, path: v.brand === 'OTHER' ? v.path || '' : '' }) })
+  })
 }
 
 const ACTIONS = {
@@ -336,10 +399,30 @@ const ACTIONS = {
   async pause(d) { await api.call('PATCH', '/sites/' + site().id, { pause: +d.min }); closeSheet(); await refresh(); toast(+d.min ? 'Alerts are paused.' : 'Alerts are on again.') },
   async test() { const r = await post(`/sites/${site().id}/test-alert`); await refresh(); toast('Test alert sent.'); return r },
   camera: d => cameraSheet(d.id),
-  'how-camera': () => sheet('Add a camera', h`<p>Cameras are added on the site phone, because only it is on the same Wi-Fi.</p><ol class="how"><li>Open the ${C.product} site app on that phone.</li><li>Add the recorder or the camera there.</li><li>It appears here by itself.</li></ol><p class="soft small">The recorder's password stays on that phone. We never ask for it here.</p>`),
+  'how-camera': () => { const d = site().devices.find(d => d.api === 2); if (d) return ACTIONS['open-phone'](d); sheet('Add a camera', h`<p>Cameras are added on the site phone, because only it is on the same Wi-Fi.</p><ol class="how"><li>Open the ${C.product} site app on that phone.</li><li>Add the recorder or the camera there.</li><li>It appears here by itself.</li></ol><p class="soft small">The recorder's password stays on that phone. We never ask for it here.</p>`) },
   'add-site': () => ask(S.sites.length ? 'Add a site' : 'Name your site', field('name', 'Name', 'required maxlength="100" placeholder="Moharli Resort" autocomplete="off"', 'Your people see it in every alert.'), 'Save', async v => { siteId = (await post('/sites', { name: v.name })).id; store.set('site', siteId) }),
   'rename-site': () => ask('Rename the site', field('name', 'Name', `required maxlength="100" value="${val(site().name)}"`), 'Save', v => api.call('PATCH', '/sites/' + site().id, { name: v.name })),
   'delete-site': () => ask(`Remove ${site().name}?`, h`<p>This deletes its cameras, people and saved alerts, and unlinks its phone. It cannot be undone.</p>`, 'Remove the site', () => api.call('DELETE', '/sites/' + site().id), { fire: 1 }),
+  'open-phone': d => { phoneId = d.id || phoneId; location.hash = 'phone' },
+  'pick-phone': d => { phoneId = d.id; draw() },
+  'rename-phone': d => ask('Name of the phone', field('name', 'Name', `required maxlength="100" value="${val(dev().name)}"`, 'Such as Reception phone.'), 'Save', v => api.call('PATCH', at(), { name: v.name })),
+  recorder: d => recorderSheet(d.id),
+  'recorder-found': d => recorderSheet('', d.id),
+  'remove-recorder': d => ask('Remove this recorder?', h`<p>Its cameras are removed from this app too, and nobody watches them.</p>`, 'Remove', () => api.call('DELETE', `${at()}/recorders/${d.id}`), { fire: 1 }),
+  'choose-cameras'(d) {
+    const x = dev(), r = x.recorders.find(r => r.id === d.id), have = new Set(site().cameras.filter(c => c.id.startsWith(x.id + '-') && c.recorder === r.id).map(c => c.channel)), left = plan().cameras - S.usage.cameras
+    ask('Choose the cameras', h`${r.channels.length ? h`<fieldset><legend>Cameras on this recorder</legend><div class="picks">${r.channels.map(n => h`<label><input type="checkbox" name="channels" value="${n}" ${have.has(n) ? raw('checked disabled') : ''}>Camera ${n}</label>`)}</div></fieldset>` : field('number', 'Camera number on the recorder', 'type="number" min="1" max="64" required value="1"')}<p class="small soft">One phone watches up to 10 cameras. Your plan has room for ${n1(Math.max(0, left), 'more active camera')}. You can name them afterwards, and remove one from its own settings.</p>`, 'Use these', v => {
+      const list = r.channels.length ? v.all('channels').map(Number) : [+v.number]
+      if (!list.length) throw new Error('Choose at least one camera.')
+      return post(`${at()}/cameras`, { recorder: r.id, channels: list })
+    })
+  },
+  'own-camera': async () => { await post(`${at()}/cameras`, { recorder: '', channels: [] }); await refresh(); toast('Added. Point the phone at the place to watch.') },
+  run: async (d, el) => { await post(`${at()}/commands`, { type: d.id, recorder: el?.dataset.key.slice(3 + d.id.length) || '' }); await refresh(); toast('The phone has been asked.') },
+  'load-test': () => ask('Start the load test?', h`<p>The phone pretends to have ten cameras and measures its speed. The site is not watched meanwhile. It ends by itself after 15 minutes, and you can stop it any time.</p>`, 'Start', () => post(`${at()}/commands`, { type: 'load_test' })),
+  'watch-stop': () => ask('Stop the watch?', h`<p>The phone stops looking at all cameras until you start it again. Nobody is told about anything.</p>`, 'Stop the watch', () => api.call('PATCH', at(), { watching: false }), { fire: 1 }),
+  'watch-start': async () => { await api.call('PATCH', at(), { watching: true }); await refresh(); toast('The watch starts again.') },
+  'alarm-here': async () => { await api.call('PATCH', at(), { alarm_here: !dev().alarm_here }); await refresh(); toast('Saved.') },
   unlink: d => ask('Unlink this phone?', h`<p>It stops reporting at once, and nobody watches its cameras until you link a phone again. Their settings are kept. Use this when the phone is lost or stolen. For a planned change, choose Replace.</p>`, 'Unlink', () => api.call('DELETE', `/sites/${site().id}/devices/${d.id}`), { fire: 1 }),
   'two-on': async () => {
     const r = await post('/two-step/start')
@@ -365,14 +448,14 @@ const ACTIONS = {
     sheet('Invitations', h`${list.length ? h`<ul class="told">${list.map(i => h`<li style="align-items:center"><span><b>${i.email}</b><br><span class="small soft">${i.note ? i.note + ', ' : ''}${dayOf(i.ts)}</span></span><span class="row" style="justify-content:flex-end"><span class="badge ${say[i.status][1]}">${say[i.status][0]}</span>${i.status === 'open' ? h`<button class="btn small quiet" data-do="cancel-invite" data-id="${i.id}">Cancel</button>` : ''}</span></li>`)}</ul>` : h`<p class="soft">Nobody is invited yet.</p>`}<button class="btn wide" data-do="invite">Invite a customer</button>`)
   },
   async 'cancel-invite'(d) { await api.call('DELETE', '/invites/' + d.id); await ACTIONS.invites(); toast('Cancelled. The link no longer works.') },
-  replace: d => { const p = site().devices.find(x => x.id === d.id); sheet(`Replace ${p.name}`, h`<p>The new phone takes over the camera names, switches and alert times.</p><ol class="how"><li>Put the new phone on a charger, on the same Wi-Fi as the cameras.</li><li>Type the recorder's password on it once more. We never store that password, so we can't copy it.</li><li>The old phone keeps watching until the new one sees a camera. Then it is signed off.</li></ol><button class="btn wide" data-do="link" data-id="${p.id}">Continue</button>`) },
+  replace: d => { const p = site().devices.find(x => x.id === d.id); sheet(`Replace ${p.name}`, h`<p>The new phone takes over the camera names, switches and alert times.</p><ol class="how"><li>Put the new phone on a charger, on the same Wi-Fi as the cameras.</li><li>Type the recorder's password here once more. It was locked for the old phone only, so nobody can copy it.</li><li>The old phone keeps watching until the new one sees a camera. Then it is signed off.</li></ol><button class="btn wide" data-do="link" data-id="${p.id}">Continue</button>`) },
   async link(d) {
     const s = site(), before = new Set(s.devices.map(d => d.id)), r = await post(`/sites/${s.id}/link-code`, { replaces: d.id || '' })
     const app = C.site_app_url ? h`<a href="${C.site_app_url}" target="_blank" rel="noopener">Get the site app</a>` : `the ${C.product} site app`
     const timer = setInterval(async () => {
       try { await refresh() } catch { return }
       const now = S.sites.find(x => x.id === s.id)?.devices.find(d => !before.has(d.id))
-      if (now) { clearInterval(timer); sheet('Phone linked', h`<p class="note good"><b>${now.name}</b> now belongs to ${s.name}.</p><p>${now.replaces ? 'Next, add the recorder on the new phone. As soon as it sees a camera it takes over, and you get a message. Then you can switch the old phone off.' : 'Next, add the recorder or cameras on that phone. They appear here by themselves.'}</p><button class="btn wide" data-do="close">Done</button>`) }
+      if (now) { clearInterval(timer); sheet('Phone linked', h`<p class="note good"><b>${now.name}</b> now belongs to ${s.name}.</p><p>${now.replaces ? now.api === 2 ? 'Next, type the recorder’s password here. As soon as the new phone sees a camera it takes over, and you get a message.' : 'Next, add the recorder on the new phone. As soon as it sees a camera it takes over, and you get a message. Then you can switch the old phone off.' : now.api === 2 ? 'Next, choose your recorder and cameras here. Nothing more to do on that phone.' : 'Next, add the recorder or cameras on that phone. They appear here by themselves.'}</p><button class="btn wide" data-do="close">Done</button>`, now.api === 2 && (() => { phoneId = now.id; location.hash = 'phone' })) }
     }, 4000)
     sheet('Link the site phone', h`<ol class="how"><li>On the phone that stays at the site, open ${app}.</li><li>Tap <b>Link this phone</b>.</li><li>Scan this picture or type the code.</li></ol>
       <div class="row" style="gap:20px"><img class="qr" src="${r.qr}" alt="QR code with the link code"><div><p class="code">${r.code.slice(0, 4)}<br>${r.code.slice(4)}</p><p class="small soft">Works once, for ${r.seconds / 60} minutes</p></div></div>
@@ -390,7 +473,7 @@ const ACTIONS = {
     { after: c && h`<button class="link" data-do="remove-person" data-id="${c.id}">Remove ${c.name}</button>` })
   },
   async 'remove-person'(d) { await api.call('DELETE', `/sites/${site().id}/contacts/${d.id}`); closeSheet(); await refresh(); toast('Removed.') },
-  'remove-camera': async d => { await api.call('DELETE', `/sites/${site().id}/cameras/${d.id}`); closeSheet(); await refresh(); toast('Removed. It comes back if the site phone still watches it.') },
+  'remove-camera': async d => { await api.call('DELETE', `/sites/${site().id}/cameras/${d.id}`); closeSheet(); await refresh(); toast('Removed.') },
   'plan-sheet'(d) {
     const p = C.plans.find(x => x.id === d.id)
     ask(`Choose ${p.name}`, h`<p class="price">${rupees(p.price)}<small> a month, before GST</small></p><p>${n1(p.cameras, 'active camera')} and ${n1(p.alerts, 'full alert')} a month. It starts at once.</p><p class="note fire"><b>Test mode:</b> no payment is taken. This is where UPI or card payment will be.</p>`, 'Start without payment', () => post('/plan', { plan: p.id }))
@@ -485,7 +568,7 @@ async function door(mode, note = '') {
     store.set('known', 1); await start()
     if (r.recovery) sheet('Save this recovery code', h`<p>${C.codes.email || C.codes.phone ? 'It gets you back in when you lose your mobile or your email.' : 'It is the only way back in if you forget your password.'} Take a screenshot or write it down.</p><p class="recovery">${r.recovery}</p><p class="small soft">We show it only now.</p><button class="btn wide" data-do="close">I have saved it</button>`)
   }
-  $('#app').innerHTML = h`<div class="door"><div class="scene">${SCENE}<p class="logo"><img src="${api.icon || '/icon.svg'}" alt="">${C.product}</p><div><h1>Know what is at your gate tonight</h1><p style="margin-top:10px;max-width:40ch">Your own cameras, watched all night. You are called when a leopard, a tiger or a stranger comes.</p></div></div>
+  $('#app').innerHTML = h`<div class="door"><div class="scene">${SCENE}<p class="logo"><img src="${api.icon || '/icon.svg'}" alt="">${C.product}</p><div><h1>Know what is at your gate tonight</h1><p style="margin-top:10px;max-width:40ch">Your own cameras, watched all night. You are called when a stranger comes, or a wild animal where you need it.</p></div></div>
     <div class="form"><div><h2 style="font-size:30px">${M[0]}</h2>${note ? h`<p class="note">${note}</p>` : ''}${mode === 'signup' && !(C.codes.email && C.codes.phone) ? h`<p class="note small"><b>Test mode:</b> ${['email', 'phone'].filter(k => !C.codes[k]).map(k => KIND[k]).join(' and ')} codes are not connected yet, so we don’t check ${C.codes.email || C.codes.phone ? 'that one' : 'them'}.</p>` : ''}<form data-form="door">${M[1]}<p class="err" role="alert"></p><button class="btn wide">${M[2]}</button></form>
     <div class="row" style="gap:0 22px">${mode !== 'login' ? h`<button class="link" data-do="mode" data-id="login">I have an account</button>` : h`${guest || open ? h`<button class="link" data-do="mode" data-id="signup">Open an account</button>` : ''}<button class="link" data-do="mode" data-id="reset">Forgot password</button>`}<a class="link" href="/demo">Look around first</a></div></div></div></div>`
 }
@@ -497,9 +580,10 @@ document.addEventListener('click', async e => {
   if (!b) { if (e.target === $('#sheet')) closeSheet(); return }
   if (b.disabled) return
   b.disabled = true
-  try { await ACTIONS[b.dataset.do](b.dataset) } catch (err) { fail(err) } finally { b.disabled = false }
+  try { await ACTIONS[b.dataset.do](b.dataset, b) } catch (err) { fail(err) } finally { b.disabled = false }
 })
 document.addEventListener('change', async e => {
+  if (e.target.id === 'f-brand') { $('#f-other').hidden = e.target.value !== 'OTHER'; return }
   if (e.target.name === 'when') { $('#hours').hidden = e.target.value === 'all'; return }
   const el = e.target.closest('[data-change=active]')
   if (!el) return
@@ -524,7 +608,15 @@ addEventListener('hashchange', () => { if (!S) { if (joining()) door(); return }
 addEventListener('beforeinstallprompt', e => { e.preventDefault(); installer = e })
 document.addEventListener('visibilitychange', () => { if (!document.hidden && S) refresh().catch(fail) })
 // Only while someone looks: the free server may sleep the rest of the time.
-setInterval(() => { if (!document.hidden && S) refresh().catch(e => e.status && fail(e)) }, 15000)
+setInterval(() => { if (!document.hidden && S && route() !== 'phone') refresh().catch(e => e.status && fail(e)) }, 15000)
+// The page of the site phone is live: the phone is asked to answer quickly as long as somebody looks.
+setInterval(async () => {
+  if (document.hidden || !S || route() !== 'phone' || !site()?.devices.length) return
+  try {
+    if (dev().api === 2 && Date.now() - nearAt > 50000) { nearAt = Date.now(); await post(`${at()}/near`) }
+    await refresh()
+  } catch (e) { e.status && fail(e) }
+}, 4000)
 
 async function start() {
   S = null

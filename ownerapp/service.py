@@ -24,7 +24,9 @@ from zoneinfo import ZoneInfo
 
 from ownerapp import totp
 from ownerapp.channels import CHANNELS, Channel, Outgoing, build_channels
-from ownerapp.codes import Authenticator, Codes, Problem, build_senders, digest, recovery_hash
+from ownerapp.codes import Authenticator, Codes, build_senders, recovery_hash
+from ownerapp.common import NotFound, Problem, acct, digest
+from ownerapp.phones import SitePhones
 from ownerapp.push import Gone, Pusher, allowed
 from ownerapp.settings import Settings
 from ownerapp.store import Exists, Store, build_store
@@ -47,11 +49,6 @@ MAX_CONTACTS = 10
 MAX_CAMERAS_PER_SITE = 64
 
 
-class NotFound(Problem):
-    def __init__(self):
-        super().__init__("Not found.", 404)
-
-
 def label(species: str) -> str:
     return species.replace("_", " ").capitalize()
 
@@ -71,10 +68,6 @@ def check_password(password: str, stored: str) -> bool:
 _DUMMY = hash_password(secrets.token_hex(8))  # same work for unknown emails, so timing tells nothing
 
 
-def acct(account_id: str) -> str:
-    return f"a:{account_id}"
-
-
 EMAIL = r"[^@\s]+@[^@\s]+\.[^@\s]+"
 
 
@@ -91,7 +84,7 @@ def in_hours(minute: int, start: int, end: int) -> bool:
     return start == end or (start <= minute < end if start < end else minute >= start or minute < end)
 
 
-class Service:
+class Service(SitePhones):
     def __init__(self, cfg: Settings, store: Store | None = None, channels: dict[str, Channel] | None = None):
         self.cfg = cfg
         self.store = store or build_store(cfg)
@@ -99,7 +92,9 @@ class Service:
         self._locks: dict[str, threading.RLock] = defaultdict(threading.RLock)
         self._due: dict[tuple[str, str], float] = {}  # (account, alert) -> when to look at it next
         self.pool = ThreadPoolExecutor(max_workers=8, thread_name_prefix="send")
-        self._last_silent_check = 0.0
+        # Just woken: the phones that report now get a moment before we call them silent.
+        self._last_silent_check = time.time() - 15
+        self._woken: dict[str, float] = {}
         self._last_awake = 0.0
         system = self.store.get("system", "keys")
         if not system:
@@ -626,7 +621,7 @@ class Service:
 
     def _drop_devices(self, site: dict) -> None:
         for device_id in site["devices"]:
-            self.store.delete("device", device_id)
+            self._end_key(device_id, "unlinked")
 
     def delete_site(self, account_id: str, site_id: str) -> None:
         with self._locks[account_id]:
@@ -660,6 +655,7 @@ class Service:
             cam.update({k: change[k] for k in ("label", "active", "animals", "people", "start", "end") if k in change})
             cam["muted"] = 0
             self.store.put(acct(account_id), site)
+            self.wake_cameras(site, camera_id)
 
     def remove_camera(self, account_id: str, site_id: str, camera_id: str) -> None:
         with self._locks[account_id]:
@@ -668,6 +664,7 @@ class Service:
                 raise NotFound
             self._drop_photo(account_id, self._still(site_id, camera_id))
             self.store.put(acct(account_id), site)
+            self.wake_cameras(site, camera_id)
 
     # ---------------------------------------------------------------- contacts
     def save_contact(self, account_id: str, site_id: str, contact_id: str | None, data: dict) -> str:
@@ -720,7 +717,7 @@ class Service:
                 continue
         raise Problem("Please try again.", 503)
 
-    def link(self, code: str, device_name: str, version: str) -> dict:
+    def link(self, code: str, device_name: str, version: str, api: int = 1, public_key: str = "") -> dict:
         code = re.sub(r"\D", "", code)
         found = self.store.get("link", code) if len(code) == 8 else None
         if not found:
@@ -741,12 +738,18 @@ class Service:
                     "replaces": found.get("replaces") if found.get("replaces") in site["devices"] else "",
                 },
             )
+            if api >= 2:
+                d = self.store.get("device", device_id)
+                before = self.store.get("device", d["replaces"]) if d["replaces"] else None
+                inherited = self._without_logins(before["setup"]) if before and before.get("setup") else None if before else site.pop("left", None)
+                d.update(api=2, rev=0, applied=0, public_key=public_key, busy_until=now + 600, heir=bool(inherited), **({"setup": inherited} if inherited else {}))
+                self.store.put("device", d)
             site["devices"].append(device_id)
             self.store.put(acct(account_id), site)
         old = self.store.get("device", found["replaces"]) if found.get("replaces") else None
         cameras = [{"id": c["cid"], "name": c["name"], "channel": c.get("channel")} for k, c in site["cameras"].items() if c.get("lost") or (old and k.startswith(old["id"] + "-"))]
         extra = {"replaces": {"name": old["name"] if old else "", "cameras": cameras}} if cameras or old else {}
-        return {**extra, "key": f"{device_id}.{secret}", "site_name": site["name"], "server": self.cfg.public_url, "heartbeat_seconds": self.cfg.heartbeat_seconds}
+        return {**extra, "key": f"{device_id}.{secret}", "site_name": site["name"], "server": self.cfg.public_url, "heartbeat_seconds": self.cfg.heartbeat_seconds, "account": self.opaque(account_id)}
 
     def device_for_key(self, key: str) -> dict | None:
         m = re.fullmatch(r"([0-9a-f]{16})\.([\w-]{20,80})", key or "", re.ASCII)
@@ -755,6 +758,8 @@ class Service:
             return None
         if doc["kind"] == "replaced":
             raise Problem("Another phone has taken over from this one.", 401, reason="replaced")
+        if doc["kind"] == "unlinked":
+            raise Problem("The owner has unlinked this phone.", 401, reason="unlinked")
         return doc
 
     def remove_device(self, account_id: str, site_id: str, device_id: str) -> None:
@@ -767,14 +772,24 @@ class Service:
 
     def _retire(self, site: dict, device_id: str, replaced: bool = False) -> None:
         """The phone's key stops working at once. Its cameras keep their settings and wait for the next phone."""
-        old = self.store.get("device", device_id)
-        self.store.delete("device", device_id)
-        if old and replaced:  # lets that phone know it may stop; on any other refusal it keeps watching
-            self.store.put("device", {"id": device_id, "kind": "replaced", "ts": time.time(), "hash": old["hash"]}, 90 * 86400)
+        old = self._end_key(device_id, "replaced" if replaced else "unlinked")
+        if old and old.get("setup") and not replaced:  # the next phone of this site starts with these, and asks for the logins
+            site["left"] = self._without_logins(old["setup"])
         site["devices"].remove(device_id)
         for k, c in site["cameras"].items():
             if k.startswith(device_id + "-"):
                 c.update(lost=True, online=False)
+
+    def _end_key(self, device_id: str, why: str) -> dict | None:
+        """Lets that phone know it may stop and forget its cameras. On any other refusal it keeps watching."""
+        old = self.store.get("device", device_id)
+        if old:
+            self.store.put("device", {"id": device_id, "kind": why, "ts": time.time(), "hash": old["hash"]}, 90 * 86400)
+        return old
+
+    @staticmethod
+    def _without_logins(setup: dict) -> dict:
+        return {**setup, "recorders": [{**r, "login": "", "needs_login": True} for r in setup["recorders"]]}
 
     def _take_over(self, account_id: str, site: dict, device: dict, now: float) -> None:
         """The new phone has shown that it works: now, and not before, the old one is retired."""
@@ -790,6 +805,7 @@ class Service:
 
     def _found_again(self, account_id: str, site: dict, key: str, cid: str, name: str) -> dict | None:
         """A camera that an earlier phone watched, by its id or else its name: it keeps its settings."""
+        name = name or "\0"
         lost = [(k, c) for k, c in site["cameras"].items() if c.get("lost")]
         hit = next((x for x in lost if x[1]["cid"] == cid), None) or next((x for x in lost if x[1]["name"] == name), None)
         if not hit:
@@ -946,7 +962,8 @@ class Service:
             key = self._camera_key(device["id"], cid)
             cam = site["cameras"].get(key) or next((c for k, c in site["cameras"].items() if k.startswith(device["id"] + "-") and c["name"] == r["camera"]), None)
             if not cam:
-                cam = self._add_camera(account_id, site, key, cid, r["camera"])
+                make = self._found_again if device.get("api") == 2 else self._add_camera  # there only the owner adds cameras
+                cam = make(account_id, site, key, cid, r["camera"])
                 self.store.put(acct(account_id), site)
             test = bool(r.get("test"))
             if cam and not test and not self._wanted(site, cam, r["species"], ts):
@@ -1007,7 +1024,7 @@ class Service:
             urgent = a["species"] in BIG_ANIMALS or a["test"] or not a["push"]
             if status == "open" and not urgent:
                 a["next_at"] = now + self.cfg.app_first_seconds
-            elif not self._next_step(account_id, a, site, now):
+            elif a.get("level") == "warn" or not self._next_step(account_id, a, site, now):
                 a["next_at"] = now + 900 if status == "open" else None  # nobody to call: leave it open for the app
             self.store.put("due", {"id": alert_id, "kind": "due", "ts": now, "account": account_id})
             self._due[(account_id, alert_id)] = 0.0
@@ -1017,10 +1034,11 @@ class Service:
     def _save_alert(self, account_id: str, a: dict) -> None:
         self.store.put(acct(account_id), a, self.cfg.retention_days * 86400)
 
-    def _health(self, account_id: str, site_id: str, text: str, now: float) -> None:
+    def _health(self, account_id: str, site_id: str, text: str, now: float, level: str = "") -> None:
+        """Level: bad, warn or good. A warning goes only to the app."""
         with self._locks[account_id]:
             site = self._site(account_id, site_id)
-            self._new_alert(account_id, site_id, site, "alert-" + secrets.token_hex(12), now, "info", now, kind="health", text=text)
+            self._new_alert(account_id, site_id, site, "alert-" + secrets.token_hex(12), now, "info", now, kind="health", text=text, level=level)
 
     def test_alert(self, account_id: str, site_id: str) -> str:
         with self._locks[account_id]:
@@ -1063,7 +1081,7 @@ class Service:
                 except Exception:  # one bad alert must not hold up the others
                     log.exception("Alert %s: error, trying again", key[1])
                     self._due[key] = now + 5
-        if now - self._last_silent_check >= 300:
+        if abs(now - self._last_silent_check) >= 60:
             self._last_silent_check = now
             self.find_silent(now)
         if self._due and self.cfg.public_url.startswith("https://") and now - self._last_awake > 60:
@@ -1157,9 +1175,13 @@ class Service:
         lines += ["See the photo and answer:", f"{self.cfg.public_url}/a/{self.link_token(account_id, a['id'], contact_id)}"]
         return f"{product} {head}: {what} at {site['name']}", "\n".join(lines)
 
+    def _patience(self, d: dict) -> float:
+        """Two missed reports."""
+        return 2 * self.cfg.report_seconds + 30 if d.get("api") == 2 else self.cfg.silent_seconds
+
     def find_silent(self, now: float) -> None:
         for d in self.store.list("device", "device"):
-            if d["silent"] or d.get("replaces") or now - d["last_seen"] < self.cfg.silent_seconds:
+            if d["silent"] or d.get("replaces") or now - d["last_seen"] < self._patience(d):
                 continue
             with self._locks[d["account"]]:
                 fresh = self.store.get("device", d["id"])
@@ -1167,8 +1189,9 @@ class Service:
                     continue
                 self.store.put("device", {**fresh, "silent": True})
                 minutes = int((now - d["last_seen"]) // 60)
+                last = "".join(f" Before that: {p['text']}" for p in fresh.get("problems", [])[:2])
                 try:
-                    self._health(d["account"], d["site"], f"No word from {d['name']} for {minutes} minutes. The site is not being watched. Check its power and internet.", now)
+                    self._health(d["account"], d["site"], f"No word from {d['name']} for {minutes} minutes. The site is not being watched. Check its power and internet.{last}", now, level="bad")
                 except NotFound:
                     self.store.delete("device", d["id"])
 
@@ -1245,7 +1268,7 @@ class Service:
             devices = []
             for d in filter(None, (self.store.get("device", i) for i in s["devices"])):
                 view = {k: d.get(k) for k in ("id", "name", "version", "last_seen", "battery", "charging", "temp_c", "replaces")}
-                devices.append(view | {"online": now - d["last_seen"] < self.cfg.silent_seconds, "heard": "battery" in d or bool(s["cameras"])})
+                devices.append(view | {"online": now - d["last_seen"] < self._patience(d) and not (d.get("api") == 2 and d["silent"]), "heard": "battery" in d or bool(s["cameras"])} | self.phone_view(s, d))
             up = {d["id"] for d in devices if d["online"]}
             cameras = [{"id": k, **{x: v for x, v in c.items() if x != "cid"}, "lost": bool(c.get("lost")), "phone_online": k.split("-")[0] in up} for k, c in s["cameras"].items()]
             sites.append(

@@ -146,6 +146,12 @@ class Link(BaseModel):
     code: Annotated[str, Field(max_length=20)]
     device_name: Short = ""
     app_version: Annotated[str, Field(max_length=40)] = ""
+    api: int = Field(1, ge=1, le=99)
+    public_key: Annotated[str, Field(max_length=600, pattern=r"^[A-Za-z0-9+/=]*$")] = ""
+
+
+Id = Annotated[str, Field(max_length=40, pattern=r"^[A-Za-z0-9_-]*$")]
+Word = Annotated[str, Field(max_length=40)]
 
 
 class PhoneCamera(BaseModel):
@@ -154,6 +160,67 @@ class PhoneCamera(BaseModel):
     online: bool = True
     on: bool = True
     channel: int | None = Field(None, ge=0, le=1000)
+    state: Word | None = None
+    check_seconds: float | None = Field(None, ge=0, le=100_000, allow_inf_nan=False)
+    behind: bool = False
+
+
+class PhoneRecorder(BaseModel):
+    id: Id
+    state: Word = ""
+    brand: Word = ""
+    channels: list[Annotated[int, Field(ge=0, le=1000)]] = Field([], max_length=64)
+
+
+class Found(BaseModel):
+    host: Short
+    brand: Word = ""
+    name: Short = ""
+    channels: int | None = Field(None, ge=0, le=1000)
+
+
+class Health(BaseModel):
+    key: Annotated[str, Field(min_length=1, max_length=60)]
+    level: Literal["warn", "bad"]
+    since: float = Field(0, allow_inf_nan=False)
+    text: Annotated[str, Field(max_length=300)]
+
+
+class Result(BaseModel):
+    id: Id
+    ok: bool
+    text: Annotated[str, Field(max_length=500)] = ""
+
+
+class LocalRecorder(BaseModel):
+    id: Annotated[Id, Field(min_length=1)]
+    brand: Word = ""
+    host: Short = ""
+
+
+class LocalCamera(BaseModel):
+    id: Annotated[Id, Field(min_length=1)]
+    recorder: Id = ""
+    channel: int = Field(0, ge=0, le=1000)
+    name: Annotated[str, Field(min_length=1, max_length=100)]
+    on: bool = True
+    animals: bool = True
+    people: bool = True
+    start: int = Field(0, ge=0, lt=1440)
+    end: int = Field(0, ge=0, lt=1440)
+    seconds: int = Field(0, ge=0, le=3600)
+
+
+class Local(BaseModel):
+    recorders: list[LocalRecorder] = Field([], max_length=64)
+    cameras: list[LocalCamera] = Field([], max_length=64)
+
+
+class PhoneModel(BaseModel):
+    model: Short = ""
+    ram_mb: int | None = None
+    check_ms: float | None = Field(None, allow_inf_nan=False)
+    memory_mb: float | None = Field(None, allow_inf_nan=False)
 
 
 class Heartbeat(BaseModel):
@@ -163,7 +230,51 @@ class Heartbeat(BaseModel):
     battery: int | None = Field(None, ge=0, le=100)
     charging: bool | None = None
     temp_c: float | None = Field(None, ge=-50, le=150, allow_inf_nan=False)
+    # version 2
+    api: int = Field(1, ge=1, le=99)
+    rev: int = Field(0, ge=0)
+    public_key: Annotated[str, Field(max_length=600, pattern=r"^[A-Za-z0-9+/=]*$")] = ""
+    error: Annotated[str, Field(max_length=300)] | None = None
+    watching: bool | None = None
+    recorders: list[PhoneRecorder] | None = Field(None, max_length=64)
+    found: list[Found] | None = Field(None, max_length=64)
+    missing: list[Word] | None = Field(None, max_length=20)
+    locked: bool | None = None
+    stopped_for: int | None = Field(None, ge=0)
+    going_off: bool = False
+    phone: PhoneModel | None = None
+    results: list[Result] | None = Field(None, max_length=20)
+    local: Local | None = None
+    free_mb: int | None = Field(None, ge=0)
+    wifi_dbm: int | None = Field(None, ge=-200, le=50)
+    network: Word | None = None
+    since_start: int | None = Field(None, ge=0)
+    problems: list[Health] | None = Field(None, max_length=100)
     app_version: Annotated[str, Field(max_length=40)] = ""
+
+
+class RecorderIn(BaseModel):
+    id: Id = ""
+    host: Short
+    brand: Word = ""
+    login: Annotated[str, Field(max_length=400)]
+
+
+class CamerasIn(BaseModel):
+    recorder: Id = ""
+    channels: list[Annotated[int, Field(ge=1, le=1000)]] = Field([], max_length=64)
+
+
+class CommandIn(BaseModel):
+    type: Word
+    recorder: Id = ""
+
+
+class PhoneEdit(BaseModel):
+    name: Short | None = None
+    watching: bool | None = None
+    sharp: bool | None = None
+    alarm_here: bool | None = None
 
 
 class Report(BaseModel):
@@ -477,6 +588,36 @@ def create_app(cfg: Settings | None = None, service: Service | None = None, work
         svc.remove_device(u[0], site, device)
         return {"ok": True}
 
+    @app.patch("/api/sites/{site}/devices/{device}")
+    def edit_phone(request: Request, u: User, site: str, device: str, b: PhoneEdit) -> dict:
+        if b.watching is False:
+            svc.fresh(*u)
+        svc.edit_phone(u[0], site, device, b.model_dump(exclude_none=True))
+        return {"ok": True}
+
+    @app.post("/api/sites/{site}/devices/{device}/near")
+    def near(u: User, site: str, device: str) -> dict:
+        svc.near(u[0], site, device)
+        return {"ok": True}
+
+    @app.post("/api/sites/{site}/devices/{device}/recorders")
+    def save_recorder(u: Fresh, site: str, device: str, b: RecorderIn) -> dict:
+        return {"id": svc.save_recorder(u[0], site, device, b.id, b.host, b.brand, b.login)}
+
+    @app.delete("/api/sites/{site}/devices/{device}/recorders/{recorder}")
+    def remove_recorder(u: Fresh, site: str, device: str, recorder: str) -> dict:
+        svc.remove_recorder(u[0], site, device, recorder)
+        return {"ok": True}
+
+    @app.post("/api/sites/{site}/devices/{device}/cameras")
+    def add_cameras(u: User, site: str, device: str, b: CamerasIn) -> dict:
+        svc.add_cameras(u[0], site, device, b.recorder, b.channels)
+        return {"ok": True}
+
+    @app.post("/api/sites/{site}/devices/{device}/commands")
+    def command(u: User, site: str, device: str, b: CommandIn) -> dict:
+        return {"id": svc.command(u[0], site, device, b.type, b.recorder)}
+
     @app.patch("/api/sites/{site}/cameras/{camera}")
     def edit_camera(u: User, site: str, camera: str, b: CameraEdit) -> dict:
         svc.edit_camera(u[0], site, camera, b.model_dump(exclude_none=True))
@@ -537,6 +678,8 @@ def create_app(cfg: Settings | None = None, service: Service | None = None, work
         if not a:
             return {"alert": None}
         title = f"{'Test: ' if a['test'] else ''}{label(a['species'])} at {a['site_name']}" if a["type"] == "detection" else f"Message from {a['site_name']}"
+        if a.get("level") in ("bad", "warn"):
+            title = f"{'Site phone needs help' if a['level'] == 'bad' else 'Site phone, early warning'}: {a['site_name']}"
         return {"alert": {"id": a["id"], "title": title, "text": a["text"] or a["camera"], "urgent": a["status"] == "open"}}
 
     def jpeg(data: bytes | None) -> Response:
@@ -549,7 +692,7 @@ def create_app(cfg: Settings | None = None, service: Service | None = None, work
     def link(request: Request, b: Link) -> dict:
         limit.check("link", who(request), 10, 600)
         limit.check("link", "everybody", 300, 600)
-        return svc.link(b.code, b.device_name, b.app_version)
+        return svc.link(b.code, b.device_name, b.app_version, b.api, b.public_key)
 
     def phone(authorization: Annotated[str, Header()] = "") -> dict:
         found = svc.device_for_key(authorization[7:].strip()) if authorization.startswith("Bearer ") else None
@@ -561,7 +704,7 @@ def create_app(cfg: Settings | None = None, service: Service | None = None, work
 
     @app.post("/v1/heartbeat")
     def heartbeat(d: Phone, b: Heartbeat) -> dict:
-        return svc.heartbeat(d, b.model_dump())
+        return svc.heartbeat2(d, b.model_dump()) if b.api >= 2 else svc.heartbeat(d, b.model_dump())
 
     @app.post("/v1/reports")
     def report(d: Phone, report: Annotated[str, Form()], photos: Annotated[list[UploadFile], File()] = []) -> dict:
@@ -574,7 +717,8 @@ def create_app(cfg: Settings | None = None, service: Service | None = None, work
         images = [p.file.read(MAX_PHOTO_BYTES + 1) for p in photos[:3]]
         if any(len(i) > MAX_PHOTO_BYTES or not is_jpeg(i) for i in images):
             raise Problem("Photos must be JPEG, at most 2 MB each")
-        return svc.report(d, r.model_dump(), images)
+        answer = svc.report(d, r.model_dump(), images)
+        return {**answer, "rev": d["rev"]} if d.get("api") == 2 and "rev" in d else answer
 
     @app.post("/v1/camera-photo")
     async def still(request: Request, d: Phone, camera: Annotated[str, Field(max_length=100)]) -> dict:

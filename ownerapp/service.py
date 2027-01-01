@@ -59,6 +59,11 @@ def label(species: str) -> str:
     return species.replace("_", " ").capitalize()
 
 
+def headline(a: dict) -> str:
+    """What was seen, in words. For a zone the phone says it: "Someone is in the yard"."""
+    return a["text"] if a.get("zone") and a["text"] else label(a["species"])
+
+
 def hash_password(password: str) -> str:
     salt = os.urandom(16)
     got = hashlib.scrypt(password.encode(), salt=salt, n=2**14, r=8, p=1, dklen=32)
@@ -663,6 +668,13 @@ class Service(SitePhones, TelegramBot, Payments, Business, Desk, Logs):
                 change["label"] = change["label"].strip() or cam["name"]
             if not change.get("animals", cam["animals"]) and not change.get("people", cam["people"]):
                 raise Problem("Choose animals, people or both. To stop all alerts, switch the camera off.")
+            if "zones" in change:
+                zones = [{**z, "name": z["name"].strip(), "points": [[round(x, 4), round(y, 4)] for x, y in z["points"]]} for z in change["zones"]]
+                if len({z["id"] for z in zones}) < len(zones) or not all(z["name"] for z in zones):
+                    raise Problem("Every zone needs a name of its own.")
+                if any(0 < len(z["points"]) < 3 for z in zones):
+                    raise Problem("A zone needs at least three corners.")
+                cam["zones"] = zones
             cam.update({k: change[k] for k in ("label", "active", "animals", "people", "start", "end") if k in change})
             cam["muted"] = 0
             self.store.put(acct(account_id), site)
@@ -980,14 +992,14 @@ class Service(SitePhones, TelegramBot, Payments, Business, Desk, Logs):
                 cam = make(account_id, site, key, cid, r["camera"])
                 self.store.put(acct(account_id), site)
             test = bool(r.get("test"))
-            if cam and not test and not self._wanted(site, cam, r["species"], ts):
+            if cam and not test and not self._wanted(site, cam, r["species"], ts, r.get("zone", "")):
                 cam["muted"] += 1
                 self.store.put(acct(account_id), site)
                 self._seen(account_id, alert_id)
                 return answer
             where = cam["label"] if cam else r["camera"]
             late = age > self.cfg.late_seconds
-            if not test and (parent := self._same_sighting(account_id, site_id, cid, r["species"], ts, late)):
+            if not test and (parent := self._same_sighting(account_id, site_id, cid, r["species"], ts, late, r.get("zone", ""))):
                 room = MAX_PHOTOS - parent["photos"]
                 for i, p in enumerate(photos[: min(1, room)]):
                     self._put_photo(account_id, f"{parent['id']}-{parent['photos'] + i}", p, self.cfg.retention_days * 86400)
@@ -1001,7 +1013,7 @@ class Service(SitePhones, TelegramBot, Payments, Business, Desk, Logs):
                 self._put_photo(account_id, f"{alert_id}-{i}", p, self.cfg.retention_days * 86400)
             status = "paused" if ts < site["paused_until"] and not test else "info" if late else "open"
             self._new_alert(
-                account_id, site_id, site, alert_id, ts, status, now, camera=where, camera_id=cid, species=r["species"], rule=r.get("rule", ""),
+                account_id, site_id, site, alert_id, ts, status, now, camera=where, camera_id=cid, species=r["species"], zone=r.get("zone", ""), watch=r.get("watch", ""), text=r.get("text", "")[:200] if r.get("zone") else "", rule=r.get("rule", ""),
                 confidence=r.get("confidence"), photos=min(3, len(photos)), test=test, late=late,
             )
         return {**answer, "new": True}
@@ -1010,16 +1022,19 @@ class Service(SitePhones, TelegramBot, Payments, Business, Desk, Logs):
         self.store.put(acct(account_id), {"id": f"seen-{alert_id}"}, 7 * 86400)
 
     @staticmethod
-    def _wanted(site: dict, cam: dict, species: str, ts: float) -> bool:
+    def _wanted(site: dict, cam: dict, species: str, ts: float, zone: str = "") -> bool:
         local = datetime.fromtimestamp(ts, ZoneInfo(site["timezone"]))
+        if zone:  # it has hours of its own, and the phone may still know one that the owner has just removed
+            minute, z = local.hour * 60 + local.minute, next((z for z in cam.get("zones", []) if z["id"] == zone), None)
+            return bool(cam["active"] and z) and any(in_hours((minute - late) % 1440, z["start"], z["end"]) for late in (0, 1, 2))
         kind = "people" if species == "person" else "animals"
         return cam["active"] and cam[kind] and in_hours(local.hour * 60 + local.minute, cam["start"], cam["end"])
 
-    def _same_sighting(self, account_id: str, site_id: str, cid: str, species: str, ts: float, late: bool) -> dict | None:
+    def _same_sighting(self, account_id: str, site_id: str, cid: str, species: str, ts: float, late: bool, zone: str = "") -> dict | None:
         """A false alarm must never hide the real thing that comes after it, nor a delayed report a live one."""
         for a in self.store.list(acct(account_id), "alert", limit=50, since=ts - self.cfg.group_seconds):
             if (
-                a["site"] == site_id and a.get("camera_id") == cid and a.get("species") == species and not a["test"]
+                a["site"] == site_id and a.get("camera_id") == cid and a.get("species") == species and a.get("zone", "") == zone and not a["test"]
                 and a["status"] in (("info",) if late else ("open", "confirmed"))
                 and abs(max(a["ts"], a.get("last_ts", 0)) - ts) <= self.cfg.group_seconds and ts - a["ts"] <= 6 * self.cfg.group_seconds
             ):
@@ -1039,7 +1054,7 @@ class Service(SitePhones, TelegramBot, Payments, Business, Desk, Logs):
             self.count(account_id, ts, alerts=1)
         if status in ("open", "info"):
             a["push"] = self._push(account_id)
-            urgent = a["species"] in BIG_ANIMALS or a["test"] or not a["push"]
+            urgent = a["species"] in BIG_ANIMALS or a.get("zone") or a["test"] or not a["push"]
             if status == "open" and not urgent:
                 a["next_at"] = now + self.cfg.app_first_seconds
             elif a.get("level") == "warn" or not self._next_step(account_id, a, site, now):
@@ -1173,7 +1188,7 @@ class Service(SitePhones, TelegramBot, Payments, Business, Desk, Logs):
             subject, text = self.message_text(account_id, a, site, person["id"])
             when = datetime.fromtimestamp(a["ts"], ZoneInfo(site["timezone"])).strftime("%d %b, %I:%M %p")
             health = a["type"] == "health"
-            facts = {"place": site["name"] if health else f"{site['name']}, {a['camera']}", "time": when, "text": a["text"], "what": ("Test: " if a["test"] else "") + label(a["species"]), "link": text.rsplit("\n", 1)[-1]}
+            facts = {"place": site["name"] if health else f"{site['name']}, {a['camera']}", "time": when, "text": a["text"], "what": ("Test: " if a["test"] else "") + headline(a), "link": text.rsplit("\n", 1)[-1]}
             buttons = self.alert_buttons(account_id, a, person["id"]) if a["status"] == "open" else []
             channel.send(Outgoing(m["channel"], person["phone"], person["email"], subject, text, photo, person.get("telegram", ""), "message" if health else "alert", facts, buttons))
             result = {"status": "sent" if channel.live else "test", "error": ""}
@@ -1205,7 +1220,7 @@ class Service(SitePhones, TelegramBot, Payments, Business, Desk, Logs):
         when = datetime.fromtimestamp(a["ts"], ZoneInfo(site["timezone"])).strftime("%d %b, %I:%M %p")
         if a["type"] == "health":
             return f"{product}: message from {site['name']}", f"{product}: {site['name']}, {when}\n{a['text']}"
-        what = f"{label(a['species'])} detected"
+        what = headline(a) if a.get("zone") else f"{label(a['species'])} detected"
         head = "TEST, no danger" if a["test"] else "DELAYED ALERT" if a["late"] else "ALERT"
         lines = [f"{product} {head}: {what}", f"{site['name']}, {a['camera']}", when]
         lines += ["See the photo and answer:", f"{self.cfg.public_url}/a/{self.link_token(account_id, a['id'], contact_id)}"]

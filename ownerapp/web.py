@@ -21,7 +21,7 @@ from pydantic import BaseModel, Field, ValidationError
 
 from ownerapp import __version__
 from ownerapp.logs import Catcher
-from ownerapp.service import PAUSES, SESSION_SECONDS, TRUST_SECONDS, NotFound, Problem, Service, Worker, label
+from ownerapp.service import PAUSES, SESSION_SECONDS, TRUST_SECONDS, NotFound, Problem, Service, Worker, headline
 from ownerapp.settings import Settings
 
 log = logging.getLogger(__name__)
@@ -117,7 +117,23 @@ class SiteEdit(BaseModel):
     pause: int | None = None
 
 
+Share = Annotated[float, Field(ge=0, le=1, allow_inf_nan=False)]
+
+
+class Zone(BaseModel):
+    """A place in the picture. Corners are shares of its width and height; none = the whole picture."""
+
+    id: Annotated[str, Field(max_length=20, pattern=r"^[A-Za-z0-9_-]+$")]
+    name: Annotated[str, Field(min_length=1, max_length=40, pattern=r"^[^\x00-\x1f<>]+$")]
+    watch: Literal["enter", "stay", "parked"]
+    points: list[tuple[Share, Share]] = Field([], max_length=12)
+    start: int = Field(0, ge=0, lt=1440)
+    end: int = Field(0, ge=0, lt=1440)
+    seconds: int = Field(30, ge=5, le=3600)
+
+
 class CameraEdit(BaseModel):
+    zones: list[Zone] | None = Field(None, max_length=8)
     label: Short | None = None
     active: bool | None = None
     animals: bool | None = None
@@ -275,6 +291,7 @@ class Heartbeat(BaseModel):
     network: Word | None = None
     since_start: int | None = Field(None, ge=0)
     load_test: bool = False
+    can: list[Word] | None = Field(None, max_length=20)  # what this version of the site app understands, such as "zones"
     log: list | None = None  # looked at one by one, so that a strange entry can't stop a phone from reporting
     problems: list[Health] | None = Field(None, max_length=100)
     app_version: Annotated[str, Field(max_length=40)] = ""
@@ -313,6 +330,8 @@ class Report(BaseModel):
     sent_at: float = Field(allow_inf_nan=False)
     camera: Short = ""
     camera_id: Annotated[str, Field(max_length=40)] = ""
+    zone: Annotated[str, Field(max_length=20, pattern=r"^[A-Za-z0-9_-]*$")] = ""
+    watch: Annotated[str, Field(max_length=20, pattern=r"^[a-z_-]*$")] = ""
     species: Annotated[str, Field(max_length=40, pattern=r"^[\w -]*$")] = ""
     rule: Short = ""
     confidence: float | None = Field(None, ge=0, le=1)
@@ -785,10 +804,10 @@ def create_app(cfg: Settings | None = None, service: Service | None = None, work
         a = svc.alarm(u[0])
         if not a:
             return {"alert": None}
-        title = f"{'Test: ' if a['test'] else ''}{label(a['species'])} at {a['site_name']}" if a["type"] == "detection" else f"Message from {a['site_name']}"
+        title = f"{'Test: ' if a['test'] else ''}{headline(a)} at {a['site_name']}" if a["type"] == "detection" else f"Message from {a['site_name']}"
         if a.get("level") in ("bad", "warn"):
             title = f"{'Site phone needs help' if a['level'] == 'bad' else 'Site phone, early warning'}: {a['site_name']}"
-        return {"alert": {"id": a["id"], "title": title, "text": a["text"] or a["camera"], "urgent": a["status"] == "open"}}
+        return {"alert": {"id": a["id"], "title": title, "text": a["camera"] or a["text"], "urgent": a["status"] == "open"}}
 
     def jpeg(data: bytes | None) -> Response:
         if not data:
@@ -857,7 +876,7 @@ def create_app(cfg: Settings | None = None, service: Service | None = None, work
         when = datetime.fromtimestamp(a["ts"], ZoneInfo(a["timezone"])).strftime("%d %b %Y, %I:%M %p")
         if a["type"] == "health":
             return simple_page("Message", f"<h1>Message from {e(a['site_name'])}</h1><p>{when}</p><p>{e(a['text'])}</p>")
-        title = ("Test: " if a["test"] else "") + label(a["species"]) + " detected"
+        title = ("Test: " if a["test"] else "") + headline(a) + ("" if a.get("zone") else " detected")
         out = [f"<h1>{e(title)}</h1><p>{e(a['site_name'])}, {e(a['camera'])}<br>{when}</p>"]
         if a["photos"]:
             out.append(f'<img src="/a/{token}/photo" alt="Photo from the camera">')

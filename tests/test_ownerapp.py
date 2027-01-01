@@ -1393,3 +1393,41 @@ def test_camera_test_and_lock(owner, svc, woken):
     assert s["cameras"][0]["state"] == "live" and s["devices"][0]["load_test"] and s["devices"][0]["lock"]
     owner.patch(at, json={"lock": False})
     assert beat(phone, api=2, rev=0)["settings"]["lock"] is False
+
+
+def test_zones_for_theft(owner, svc, woken):
+    code = owner.post(f"/api/sites/{owner.site}/link-code").json()["code"]
+    phone = TestClient(owner.app)
+    phone.headers["Authorization"] = "Bearer " + phone.post("/v1/link", json={"code": code, "api": 2}).json()["key"]
+    d = state(owner)["sites"][0]["devices"][0]["id"]
+    owner.post(f"/api/sites/{owner.site}/devices/{d}/cameras", json={"recorder": ""})
+    at = f"/api/sites/{owner.site}/cameras/{state(owner)['sites'][0]['cameras'][0]['id']}"
+    zone = {"id": "z1", "name": "the diesel tank", "watch": "stay", "points": [[0.4, 0.5], [0.6, 0.5], [0.6, 0.8]], "start": 0, "end": 0, "seconds": 20}
+    for wrong in ({"points": [[0, 0], [1, 1]]}, {"points": [[0, 0], [1, 1], [2, 1]]}, {"name": "<b>"}, {"name": " "}, {"watch": "steal"}, {"id": "a b"}, {"seconds": 1}):
+        assert owner.patch(at, json={"zones": [{**zone, **wrong}]}).status_code == 422, wrong
+    assert owner.patch(at, json={"zones": [zone, zone]}).status_code == 422
+    assert "zones" not in beat(phone, api=2, rev=0)["settings"]["cameras"][0]  # as before for a camera without zones
+    gate = {**zone, "id": "z2", "name": "the gate", "watch": "enter", "points": []}
+    assert owner.patch(at, json={"zones": [zone, gate]}).status_code == 200
+    sent = beat(phone, api=2, rev=0, can=["zones"])["settings"]["cameras"][0]["zones"]
+    assert sent == [zone, gate] and state(owner)["sites"][0]["devices"][0]["can"] == ["zones"]
+    contact(owner)
+    svc.pusher.send = lambda endpoint: None  # the app alarm is on, and still nobody waits for it
+    svc.store.put(f"a:{owner.cookies['watchdog'].split('.')[0]}", {"id": "push-1", "kind": "push", "ts": time.time(), "endpoint": "x"})
+    said = "Someone has been at the diesel tank for 20 seconds"
+    first = detect(phone, camera="own-0", species="person", zone="z1", watch="stay", text=said)
+    again = detect(phone, camera="own-0", species="person", zone="z1", watch="stay", text=said)
+    other = detect(phone, camera="own-0", species="person", zone="z2", watch="enter", text="Someone is at the gate")
+    gone = detect(phone, camera="own-0", species="vehicle", zone="z9", watch="parked", text="A vehicle is gone")
+    assert [x["new"] for x in (first, again, other, gone)] == [True, False, True, False]
+    alerts = {a["zone"]: a for a in state(owner)["alerts"]}
+    assert set(alerts) == {"z1", "z2"} and alerts["z1"]["repeats"] == 1
+    assert alerts["z1"]["messages"][0]["channel"] == "call"  # at once
+    svc.tick()
+    text = svc.channels["sms"].sent[0].text
+    assert said in text and "Person" not in text
+    link_page = owner.get("/a/" + text.rsplit("/a/", 1)[1]).text
+    assert said in link_page
+    minute = (int(time.time()) // 60 + 330) % 1440  # the site is in India
+    owner.patch(at, json={"zones": [{**zone, "start": (minute + 60) % 1440, "end": (minute + 120) % 1440}]})
+    assert not detect(phone, camera="own-0", species="person", zone="z1", watch="stay", text=said, uid="outside-hours")["new"]

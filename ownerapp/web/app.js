@@ -23,6 +23,9 @@ const ICONS = {
 const icon = n => raw(`<svg class="i" viewBox="0 0 24 24" aria-hidden="true">${ICONS[n]}</svg>`)
 
 const cap = s => { s = s.replaceAll('_', ' '); return s.charAt(0).toUpperCase() + s.slice(1) }
+/** What was seen, in words. For a zone the site phone says it. */
+const title = a => `${a.test ? 'Test: ' : ''}${a.zone && a.text ? a.text : cap(a.species)}`
+const titleAt = a => a.zone && a.text ? title(a) : `${title(a)} at ${a.camera}`, where = a => a.zone ? `${a.site_name}, ${a.camera}` : a.site_name
 const n1 = (n, one, many = one + 's') => `${n} ${n === 1 ? one : many}`
 const rupees = n => '₹' + n.toLocaleString('en-IN')
 const clock = (t, tz) => new Date(t * 1000).toLocaleTimeString('en-IN', { hour: 'numeric', minute: '2-digit', timeZone: tz })
@@ -159,8 +162,8 @@ const PAGES = {
       : bad.length ? `${bad.map(c => c.label).join(', ')}: no picture. Check the camera's power and cable.` : s.paused_until ? '' : open.length ? '' : s.devices.length ? `All quiet at ${s.name}.` : `Set up ${s.name} below.`
     const recent = S.alerts.filter(a => a.site === s.id).slice(0, 5)
     const last = s.devices.map(d => d.last_seen).sort((a, b) => b - a)[0]
-    return h`${window.DEMO ? h`<p style="background:var(--mint);color:var(--night);padding:9px 18px;font-size:16px"><b>Demo.</b> Names, sightings and photos are samples. Photos: にほ (CC BY 2.0), LILA camera traps.</p>` : ''}${open.map(a => h`<div class="band open"><div class="pic">${a.photos ? h`<img src="${api.photo(a, 0)}" alt="${cap(a.species)} on ${a.camera}">` : ''}<div>
-        <h1>${a.test ? 'Test: ' : ''}${cap(a.species)} at ${a.camera}</h1><p style="margin-top:10px">${a.site_name}, ${clock(a.ts, a.timezone)}, ${ago(a.ts)}.${a.repeats ? ` Seen ${n1(a.repeats, 'more time')} since.` : ''}</p>
+    return h`${window.DEMO ? h`<p style="background:var(--mint);color:var(--night);padding:9px 18px;font-size:16px"><b>Demo.</b> Names, sightings and photos are samples. Photos: にほ (CC BY 2.0), LILA camera traps.</p>` : ''}${open.map(a => h`<div class="band open"><div class="pic">${a.photos ? h`<img src="${api.photo(a, 0)}" alt="${title(a)} on ${a.camera}">` : ''}<div>
+        <h1>${titleAt(a)}</h1><p style="margin-top:10px">${where(a)}, ${clock(a.ts, a.timezone)}, ${ago(a.ts)}.${a.repeats ? ` Seen ${n1(a.repeats, 'more time')} since.` : ''}</p>
         <div class="row"><button class="btn" data-do="answer" data-id="${a.id}" data-as="confirmed" data-key="yes-${a.id}">I will handle this</button><button class="btn quiet" data-do="answer" data-id="${a.id}" data-as="false" data-key="no-${a.id}">False alarm</button></div>
         <p style="margin-top:12px"><a href="#${a.id}">Who was told</a></p></div></div></div>`)}
       <div class="band dark">${siteChips()}<div class="hero"><div><h1>${head}</h1>${under ? h`<p class="soft" style="margin-top:10px;max-width:56ch">${under}</p>` : ''}
@@ -193,8 +196,8 @@ const PAGES = {
       ${s.cameras.length ? h`<div class="cams">${s.cameras.map(c => {
         const kinds = c.animals && c.people ? 'People and animals' : c.animals ? 'Animals only' : 'People only'
         return h`<article class="cam">${shot(s, c)}<div class="head"><h3>${c.label}</h3><input type="checkbox" class="switch" role="switch" ${c.active ? raw('checked') : ''} data-change="active" data-id="${c.id}" data-key="sw-${c.id}" aria-label="Alerts from ${c.label}"></div>
-          <p class="small soft">${c.active ? `${kinds}, ${c.start === c.end ? 'all day' : `${said(c.start)} to ${said(c.end)}`}` : 'No alerts from this camera'}${c.muted ? `. ${n1(c.muted, 'sighting')} held back` : ''}</p>
-          <button class="link" data-do="camera" data-id="${c.id}" data-key="set-${c.id}">Change what it alerts for</button></article>`
+          <p class="small soft">${c.active ? `${kinds}, ${c.start === c.end ? 'all day' : `${said(c.start)} to ${said(c.end)}`}` : 'No alerts from this camera'}${c.active && c.zones?.length ? `. ${n1(c.zones.length, 'zone')}: ${c.zones.map(z => z.name).join(', ')}` : ''}${c.muted ? `. ${n1(c.muted, 'sighting')} held back` : ''}</p>
+          <button class="link" data-do="camera" data-id="${c.id}" data-key="set-${c.id}">Change what it alerts for</button>${c.recorder == null || c.lost ? '' : h`<button class="link" style="margin-left:20px" data-do="zones" data-id="${c.id}" data-key="zone-${c.id}">${c.zones?.length ? 'Zones' : 'Draw a zone'}</button>`}</article>`
       })}</div>` : h`<div class="empty"><h3>No cameras yet</h3><p class="soft">${s.devices.length ? 'Add your recorder or cameras in the site app on the phone that stays at the site. They appear here by themselves.' : 'First link the phone that stays at the site. It finds the cameras on the site’s Wi-Fi.'}</p>${s.devices.length ? '' : h`<button class="btn" data-do="link">Link the site phone</button>`}</div>`}</div>`
   },
 
@@ -205,7 +208,7 @@ const PAGES = {
     return h`<div class="band">${siteChips()}<div class="title"><div><h1>Who is alerted</h1><p class="soft" style="margin-top:6px">For ${s.name}. The first person to answer stops all further calls.</p></div><button class="btn" data-do="person" data-key="addperson">Add a person</button></div>
       ${test.length ? h`<p class="note fire" style="margin-bottom:26px"><b>Test mode:</b> ${test.join(', ')} ${test.length === 1 ? 'is' : 'are'} not connected to a provider yet. The app shows what would be sent, but it does not reach anybody. App alarms on this phone do work.</p>` : ''}
       <ol class="chain"><li><h3>App alarm</h3><p class="small soft">Free. Rings every phone where you switched it on, at once.</p><div class="person"><div>${S.push_devices ? `On for ${n1(S.push_devices, 'phone')}` : 'Not switched on yet'}</div><button class="btn small quiet" data-do="${pushOn ? 'push-off' : 'push-on'}" data-key="push">${pushOn ? 'Switch off here' : 'Switch on here'}</button></div></li>
-      ${steps.map((n, i) => h`<li><h3>${i ? `If nobody answers in ${C.confirm} seconds` : 'First calls and messages'}</h3>${i ? '' : h`<p class="small soft">For a tiger, leopard, bear or elephant at once. For anything else ${C.app_first} seconds after the app alarm.</p>`}
+      ${steps.map((n, i) => h`<li><h3>${i ? `If nobody answers in ${C.confirm} seconds` : 'First calls and messages'}</h3>${i ? '' : h`<p class="small soft">For a zone that you drew, and for a tiger, leopard, bear or elephant, at once. For anything else ${C.app_first} seconds after the app alarm.</p>`}
         ${s.contacts.filter(c => c.step === n).map(c => h`<div class="person"><div><b>${c.name}</b><br><span class="small soft">${[c.phone, c.email, c.telegram && `Telegram: ${c.telegram_name}`].filter(Boolean).join(', ')}</span></div><span class="small">${c.channels.map(x => NAMES[x]).join(', ')}</span>${C.telegram && !c.telegram && c.channels.includes('telegram') ? h`<button class="btn small" data-do="telegram" data-id="${c.id}" data-key="t-${c.id}">Connect Telegram</button>` : ''}<button class="btn small quiet" data-do="person" data-id="${c.id}" data-key="p-${c.id}" aria-label="Edit ${c.name}">Edit</button></div>`)}</li>`)}
       ${steps.length ? h`<li><h3>Then once more from the top</h3><p class="small soft">After two rounds the alert is marked as not answered.</p></li>` : h`<li><h3>Nobody else yet</h3><p class="small soft">Add yourself first, then a guard or a manager.</p></li>`}</ol></div>`
   },
@@ -291,7 +294,7 @@ const BRAND = { CP_PLUS: 'CP PLUS recorder', HIKVISION: 'Hikvision recorder', OT
 const STATUS = { open: ['Waiting', 'fire'], unanswered: ['Nobody answered', 'fire'], confirmed: ['Real', 'good'], false: ['False alarm', ''], paused: ['During a pause', ''], info: ['Message', ''] }
 const badge = a => { const [t, c] = a.late && a.status === 'info' ? ['Arrived late', 'fire'] : STATUS[a.status]; return h`<span class="badge ${c}">${t}</span>` }
 const row = a => h`<li><a class="item" href="#${a.id}" data-key="r-${a.id}">${a.photos ? h`<img class="thumb" src="${api.photo(a, 0)}" alt="" loading="lazy">` : h`<span class="thumb">${icon(a.type === 'health' ? 'msg' : 'cam')}</span>`}
-  <div><h3>${a.type === 'health' ? a.text : `${a.test ? 'Test: ' : ''}${cap(a.species)}`}</h3><p class="small soft"><time>${dayOf(a.ts, a.timezone) === 'Today' ? '' : `${dayOf(a.ts, a.timezone)}, `}${clock(a.ts, a.timezone)}</time>, ${a.type === 'health' ? a.site_name : a.camera}</p></div>${a.type === 'health' ? '' : badge(a)}</a></li>`
+  <div><h3>${a.type === 'health' ? a.text : title(a)}</h3><p class="small soft"><time>${dayOf(a.ts, a.timezone) === 'Today' ? '' : `${dayOf(a.ts, a.timezone)}, `}${clock(a.ts, a.timezone)}</time>, ${a.type === 'health' ? a.site_name : a.camera}</p></div>${a.type === 'health' ? '' : badge(a)}</a></li>`
 
 // ------------------------------------------------------------ dialogs
 let onSheetClose = null
@@ -354,9 +357,9 @@ async function openAlert(id) {
   try { a = allAlerts().find(x => x.id === id) || await get('/alerts/' + id) } catch (e) { toast(e.message); return history.replaceState(null, '', '#alerts') }
   if (a.type === 'health') return sheet(`Message from ${a.site_name}`, h`<p>${a.text}</p><p class="soft">${dayOf(a.ts, a.timezone)}, ${clock(a.ts, a.timezone)}</p>`)
   const res = m => ({ test: 'Test mode, not sent', sent: 'Sent', failed: 'Could not be sent', cancelled: 'Not needed', queued: 'Waiting', sending: 'Sending' })[m.status]
-  sheet(`${a.test ? 'Test: ' : ''}${cap(a.species)} at ${a.camera}`, h`
+  sheet(`${titleAt(a)}`, h`
     ${a.photos ? h`<div class="pics">${Array.from({ length: a.photos }, (_, i) => h`<img class="big" src="${api.photo(a, i)}" alt="Photo ${i + 1} of ${a.photos}">`)}</div>` : ''}
-    <p>${a.site_name}, ${dayOf(a.ts, a.timezone)}, ${clock(a.ts, a.timezone)}${a.confidence ? `. The detector is ${Math.round(a.confidence * 100)}% sure` : ''}.${a.repeats ? ` Seen ${n1(a.repeats, 'more time')} shortly after.` : ''}</p>
+    <p>${where(a)}, ${dayOf(a.ts, a.timezone)}, ${clock(a.ts, a.timezone)}${a.confidence ? `. The detector is ${Math.round(a.confidence * 100)}% sure` : ''}.${a.repeats ? ` Seen ${n1(a.repeats, 'more time')} shortly after.` : ''}</p>
     <div class="row">${badge(a)}${a.closed_by ? h`<span class="small soft">by ${a.closed_by}, ${clock(a.closed_at, a.timezone)}</span>` : ''}</div>
     <div class="row">${a.status !== 'confirmed' ? h`<button class="btn ${a.status === 'open' ? 'fire' : ''}" data-do="answer" data-id="${a.id}" data-as="confirmed">${a.status === 'open' ? 'I will handle this' : 'It was real'}</button>` : ''}${a.status !== 'false' ? h`<button class="btn quiet" data-do="answer" data-id="${a.id}" data-as="false">False alarm</button>` : ''}</div>
     <div><h3 style="margin:6px 0">Who was told</h3>${a.push ? h`<p class="small soft" style="margin-bottom:8px">App alarm to ${n1(a.push, 'phone')}</p>` : ''}
@@ -377,6 +380,62 @@ function cameraSheet(id) {
     if (!all && (!v.start || !v.end || v.start === v.end)) throw new Error('Choose two different times.')
     return api.call('PATCH', `/sites/${s.id}/cameras/${c.id}`, { label: v.label, animals: kinds.includes('animals'), people: kinds.includes('people'), start: all ? 0 : mins(v.start), end: all ? 0 : mins(v.end) })
   }, { after: h`<button class="link" data-do="remove-camera" data-id="${c.id}">Remove from this list</button>` })
+}
+
+// ------------------------------------------------------------ zones
+const KINDS = { yard: ['Yard or wall', 'the yard', 'enter', 1320, 360], door: ['Door or shutter', 'the door', 'stay', 1320, 360, 30], tank: ['Diesel tank', 'the diesel tank', 'stay', 1320, 360, 20], tyres: ['Tyres', 'the tyres', 'stay', 1320, 360, 30], parked: ['Parked vehicle', 'the parking', 'parked', 1380, 300], other: ['Something else', '', 'enter', 0, 0] }
+const WATCH = { enter: 'Someone goes in', stay: 'Someone stays there', parked: 'A parked vehicle moves' }
+const zoneText = z => `${WATCH[z.watch]}${z.watch === 'stay' ? ` for ${z.seconds} seconds` : ''}, ${z.start === z.end ? 'all day' : `${said(z.start)} to ${said(z.end)}`}`
+const shape = (z, on) => z.points.length ? h`<polygon class="${on ? 'on' : ''}" points="${z.points.map(p => p.map(n => n * 1000).join(',')).join(' ')}"/>` : ''
+const stage = (s, c, inner, attrs = '') => h`<div class="stage">${c.photo_at ? h`<img src="${api.still(s, c)}" alt="Picture of ${c.label}">` : h`<p class="none">No picture yet. Ask for one under Site phone, New photos.</p>`}<svg viewBox="0 0 1000 1000" preserveAspectRatio="none" ${raw(attrs)}>${inner}</svg></div>`
+const putZones = async (c, zones) => { await api.call('PATCH', `/sites/${site().id}/cameras/${c.id}`, { zones }); await refresh() }
+function zonesSheet(id) {
+  const s = site(), c = s.cameras.find(x => x.id === id), list = c.zones || [], d = s.devices.find(d => c.id.startsWith(d.id + '-'))
+  sheet(`Zones of ${c.label}`, h`${stage(s, c, list.map(z => shape(z)))}
+    ${d?.can?.includes('zones') ? '' : h`<p class="note small"><b>Not working yet:</b> the site phone needs the next version of its app. You can draw now, and it starts by itself after the update.</p>`}
+    ${list.length ? h`<ul class="told">${list.map(z => h`<li style="align-items:center"><span><b>${cap(z.name)}</b><br><small class="soft">${zoneText(z)}</small></span><button class="btn small quiet" data-do="zone" data-id="${c.id}" data-zone="${z.id}">Edit</button></li>`)}</ul>` : h`<p>Mark a place in the picture, such as a gate, a diesel tank or parked trucks. Alerts from a zone call your people at once. Once you draw a zone for people, people elsewhere in this picture no longer alert you.</p>`}
+    ${list.length < 8 ? h`<h3>Add a zone</h3><div class="picks">${Object.entries(KINDS).map(([k, [name]]) => h`<button class="btn small quiet" data-do="zone" data-id="${c.id}" data-kind="${k}">${name}</button>`)}</div>` : h`<p class="small soft">One camera can have 8 zones.</p>`}`)
+}
+function zoneSheet(id, zoneId, kind) {
+  const s = site(), c = s.cameras.find(x => x.id === id), list = c.zones || [], k = KINDS[kind]
+  const old = list.find(z => z.id === zoneId), z = old || { id: 'z' + Date.now().toString(36), name: k[1], watch: k[2], points: [], start: k[3], end: k[4], seconds: k[5] || 30 }
+  let pts = z.points.map(p => [...p]), held = -1, all = !!old && !pts.length
+  ask(old ? cap(z.name) : k[0], h`<p class="small" id="z-say"></p>${stage(s, c, '', 'id="z-draw"')}
+    <div class="row"><button type="button" class="btn small quiet" data-do="z-undo">Undo</button><button type="button" class="btn small quiet" data-do="z-clear">Start again</button><button type="button" class="btn small quiet" data-do="z-all">Whole picture</button></div>
+    ${field('name', 'Name of the place', `required maxlength="40" autocomplete="off" placeholder="the back gate" value="${val(z.name)}"`, 'As in a sentence: “Someone is at the diesel tank”.')}
+    <label class="f" for="f-watch">Alert when<select id="f-watch" name="watch">${Object.entries(WATCH).map(([w, n]) => h`<option value="${w}" ${w === z.watch ? raw('selected') : ''}>${n}</option>`)}</select></label>
+    <div id="z-stay" ${z.watch === 'stay' ? '' : raw('hidden')}>${field('seconds', 'For how many seconds', `type="number" min="5" max="3600" value="${z.seconds}"`)}</div>
+    <div class="pair">${field('start', 'From', `type="time" required value="${hhmm(z.start)}"`)}${field('end', 'Until', `type="time" required value="${hhmm(z.end)}"`)}</div><p class="small soft">The same time twice means all day.</p>`, 'Save', async v => {
+    if (pts.length < 3 && !all) throw new Error('Tap at least three corners in the picture, or choose Whole picture.')
+    const made = { id: z.id, name: v.name.trim(), watch: v.watch, points: pts, start: mins(v.start), end: mins(v.end), seconds: v.watch === 'stay' ? +v.seconds : z.seconds }
+    await putZones(c, old ? list.map(x => x === old ? made : x) : [...list, made])
+  }, { then: () => { zonesSheet(id); toast('Saved.') }, after: old && h`<button class="link" data-do="z-remove">Remove this zone</button>` })
+  const svg = $('#z-draw')
+  const show = () => {
+    svg.innerHTML = h`${list.filter(x => x !== old).map(x => shape(x))}${all ? h`<rect class="on" width="1000" height="1000"/>` : shape({ points: pts }, true)}${pts.map(p => h`<line class="dot" x1="${p[0] * 1000}" y1="${p[1] * 1000}" x2="${p[0] * 1000}" y2="${p[1] * 1000}"/>`)}`
+    $('#z-say').textContent = all ? 'The whole picture is watched.' : pts.length < 3 ? `Tap the corners of the place in the picture, around where feet would stand. ${pts.length} of at least 3.` : 'Drag a corner to move it, or tap to add one.'
+  }
+  const at = e => { const r = svg.getBoundingClientRect(), f = n => Math.round(Math.min(1, Math.max(0, n)) * 1000) / 1000; return [f((e.clientX - r.left) / r.width), f((e.clientY - r.top) / r.height)] }
+  svg.onpointerdown = e => {
+    e.preventDefault(); svg.setPointerCapture(e.pointerId); all = false
+    const r = svg.getBoundingClientRect(), p = at(e), near = pts.map(q => Math.hypot((q[0] - p[0]) * r.width, (q[1] - p[1]) * r.height)), i = near.indexOf(Math.min(...near))
+    if (i >= 0 && near[i] < 24) held = i
+    else if (pts.length >= 12) return toast('A zone has at most 12 corners.')
+    else { // between the two corners whose side is nearest, so that the shape does not cross itself
+      const side = (a, b) => { const X = (b[0] - a[0]) * r.width, Y = (b[1] - a[1]) * r.height, x = (p[0] - a[0]) * r.width, y = (p[1] - a[1]) * r.height, t = Math.min(1, Math.max(0, (x * X + y * Y) / (X * X + Y * Y || 1))); return Math.hypot(x - t * X, y - t * Y) }
+      const sides = pts.map((a, j) => side(a, pts[(j + 1) % pts.length]))
+      held = pts.length < 3 ? pts.length : sides.indexOf(Math.min(...sides)) + 1
+      pts.splice(held, 0, p)
+    }
+    show()
+  }
+  svg.onpointermove = e => { if (held >= 0) { pts[held] = at(e); show() } }
+  svg.onpointerup = svg.onpointercancel = () => { held = -1 }
+  ACTIONS['z-undo'] = () => { all = false; pts.pop(); show() }
+  ACTIONS['z-clear'] = () => { all = false; pts = []; show() }
+  ACTIONS['z-all'] = () => { all = true; pts = []; show() }
+  ACTIONS['z-remove'] = async () => { await putZones(c, list.filter(x => x !== old)); zonesSheet(id); toast('Removed.') }
+  show()
 }
 
 const dev = () => site().devices.find(d => d.id === phoneId) || site().devices[0], at = () => `/sites/${site().id}/devices/${dev().id}`
@@ -416,6 +475,8 @@ const ACTIONS = {
   async pause(d) { await api.call('PATCH', '/sites/' + site().id, { pause: +d.min }); closeSheet(); await refresh(); toast(+d.min ? 'Alerts are paused.' : 'Alerts are on again.') },
   async test() { const r = await post(`/sites/${site().id}/test-alert`); await refresh(); toast('Test alert sent.'); return r },
   camera: d => cameraSheet(d.id),
+  zones: d => zonesSheet(d.id),
+  zone: d => zoneSheet(d.id, d.zone, d.kind),
   'how-camera': () => { const d = site().devices.find(d => d.api === 2); if (d) return ACTIONS['open-phone'](d); sheet('Add a camera', h`<p>Cameras are added on the site phone, because only it is on the same Wi-Fi.</p><ol class="how"><li>Open the ${C.product} site app on that phone.</li><li>Add the recorder or the camera there.</li><li>It appears here by itself.</li></ol><p class="soft small">The recorder's password stays on that phone. We never ask for it here.</p>`) },
   'add-site': () => ask(S.sites.length ? 'Add a site' : 'Name your site', field('name', 'Name', 'required maxlength="100" placeholder="Moharli Resort" autocomplete="off"', 'Your people see it in every alert.'), 'Save', async v => { siteId = (await post('/sites', { name: v.name })).id; store.set('site', siteId) }),
   'rename-site': () => ask('Rename the site', field('name', 'Name', `required maxlength="100" value="${val(site().name)}"`), 'Save', v => api.call('PATCH', '/sites/' + site().id, { name: v.name })),
@@ -542,7 +603,7 @@ function ring() {
   open.forEach(x => seenAlarms.add(x.id))
   if (!a) return
   const d = $('#alarm'); d.dataset.id = a.id
-  d.innerHTML = h`<div class="ring">${a.photos ? h`<img src="${api.photo(a, 0)}" alt="${cap(a.species)} on ${a.camera}">` : ''}<div><h1 id="alarm-title">${a.test ? 'Test: ' : ''}${cap(a.species)} at ${a.camera}</h1><p style="margin-top:8px">${a.site_name}, ${clock(a.ts, a.timezone)}</p></div>
+  d.innerHTML = h`<div class="ring">${a.photos ? h`<img src="${api.photo(a, 0)}" alt="${title(a)} on ${a.camera}">` : ''}<div><h1 id="alarm-title">${titleAt(a)}</h1><p style="margin-top:8px">${where(a)}, ${clock(a.ts, a.timezone)}</p></div>
     <button class="btn" data-do="answer" data-id="${a.id}" data-as="confirmed">I will handle this</button><button class="btn quiet" data-do="answer" data-id="${a.id}" data-as="false">False alarm</button><button class="link" data-do="stop-alarm">Only stop the sound</button></div>`
   if (!d.open) d.showModal()
   siren(); navigator.vibrate?.([600, 200, 600, 200, 600, 200, 1200])
@@ -609,6 +670,7 @@ document.addEventListener('click', async e => {
 })
 document.addEventListener('change', async e => {
   if (e.target.id === 'f-brand') { $('#f-other').hidden = e.target.value !== 'OTHER'; return }
+  if (e.target.id === 'f-watch') { $('#z-stay').hidden = e.target.value !== 'stay'; return }
   if (e.target.name === 'when') { $('#hours').hidden = e.target.value === 'all'; return }
   const el = e.target.closest('[data-change=active]')
   if (!el) return

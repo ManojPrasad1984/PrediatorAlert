@@ -24,7 +24,7 @@ MAX_PHONE_CAMERAS = 10
 MAX_RECORDERS = 10
 BUSY_SECONDS = 120  # after a change the phone reports every few seconds for so long
 BRANDS = ("CP_PLUS", "HIKVISION", "OTHER", "")
-TOLD = ("battery", "charging", "temp_c", "free_mb", "wifi_dbm", "network", "since_start", "phone", "locked", "missing", "error", "recorders", "found")
+TOLD = ("battery", "charging", "temp_c", "free_mb", "wifi_dbm", "network", "since_start", "phone", "locked", "missing", "error", "recorders", "found", "can")
 
 
 class SitePhones:
@@ -60,7 +60,7 @@ class SitePhones:
             "recorders": [{"id": r["id"], "brand": r["brand"], **({"login": r["login"]} if r.get("login") else {})} for r in setup["recorders"]],
             "cameras": [
                 {"id": c["cid"], "recorder": c["recorder"], "channel": c.get("channel") or 0, "name": c["label"], "on": bool(c["active"]),
-                 "animals": c["animals"], "people": c["people"], "start": c["start"], "end": c["end"], "seconds": c.get("seconds", 0)}
+                 "animals": c["animals"], "people": c["people"], "start": c["start"], "end": c["end"], "seconds": c.get("seconds", 0), **({"zones": c["zones"]} if c.get("zones") else {})}
                 for c in self._phone_cameras(site, device)
             ],
         }
@@ -337,7 +337,7 @@ class SitePhones:
         setup, heard = self._setup(d), {r["id"]: r for r in d.get("recorders") or []}
         want = self.settings(site, dict(d))["rev"]
         return {
-            "api": 2, "watching": setup["watching"], "sharp": setup["sharp"], "alarm_here": setup["alarm_here"], "lock": setup.get("lock", True), "load_test": bool(d.get("load_test")), "public_key": d.get("public_key", ""),
+            "api": 2, "watching": setup["watching"], "sharp": setup["sharp"], "alarm_here": setup["alarm_here"], "lock": setup.get("lock", True), "load_test": bool(d.get("load_test")), "can": d.get("can") or [], "public_key": d.get("public_key", ""),
             "waiting": want != d.get("applied"), "problems": d.get("problems", []), "found": d.get("found") or [],
             "recorders": [
                 {k: r.get(k) for k in ("id", "host", "brand", "needs_login")} | {"state": heard.get(r["id"], {}).get("state", ""), "channels": heard.get(r["id"], {}).get("channels") or []}

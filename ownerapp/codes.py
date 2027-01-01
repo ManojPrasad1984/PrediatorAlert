@@ -32,7 +32,7 @@ log = logging.getLogger(__name__)
 
 CODE_SECONDS = 600
 MAX_TRIES = 5  # wrong codes per challenge; a new sending gives five more
-MAX_SENDS = 3  # per challenge
+MAX_SENDS = 4  # per challenge
 PER_HOUR = {True: 10, False: 4}  # codes to one address: after a right password or in a session, and without either
 
 
@@ -61,7 +61,7 @@ class OwnCode:
         text = f"Your {self.product} code is {shown}. It ends in 10 minutes."
         if mail:
             text += "\n\nNever give this code to anyone, also not to us. If you did not ask for it, somebody may know your password: change it."
-        self.channel.send(Outgoing(self.kind, "" if mail else to, to if mail else "", f"{code} is your {self.product} code", text))
+        self.channel.send(Outgoing(self.kind, "" if mail else to, to if mail else "", f"{code} is your {self.product} code", text, purpose="code", facts={"code": code}))
         return ""
 
     def check(self, ref: str, to: str, code: str) -> bool:
@@ -143,6 +143,21 @@ class TwilioVerify:
         return r.get("status") == "approved"
 
 
+class TelegramCode(OwnCode):
+    """Free. Telegram has checked the number, and the person has shown it to our bot by pressing "Share my number"."""
+
+    def __init__(self, channel: Channel, product: str, chat_of):
+        super().__init__(channel, "telegram", product)
+        self.chat_of = chat_of
+
+    def send(self, to: str, code: str) -> str:
+        chat = self.chat_of(to)
+        if not chat:
+            raise Problem("Open our Telegram bot once and share this number. Then send the code again.")
+        self.channel.send(Outgoing("telegram", to, "", "", f"Your {self.product} code is {code}. It ends in 10 minutes.\n\nNever give it to anyone, also not to us.", telegram=chat, purpose="code"))
+        return ""
+
+
 class Authenticator:
     """The owner's authenticator app: free, and nothing is sent. Used where no mobile code can be asked for."""
 
@@ -158,7 +173,7 @@ class Authenticator:
         return self._check(to, code)
 
 
-def build_senders(cfg: Settings, channels: dict[str, Channel]) -> dict[str, Sender | None]:
+def build_senders(cfg: Settings, channels: dict[str, Channel], chat_of=lambda phone: "") -> dict[str, Sender | None]:
     """Another provider needs only a class with send() and check(), and a line here."""
     email = OwnCode(channels["email"], "email", cfg.product_name) if channels["email"].live else None
     kind, phone = cfg.phone_codes, None
@@ -166,6 +181,8 @@ def build_senders(cfg: Settings, channels: dict[str, Channel]) -> dict[str, Send
         phone = MessageCentral(cfg.messagecentral_customer, cfg.messagecentral_password)
     elif kind == "twilio-verify" and cfg.twilio_account_sid and cfg.twilio_auth_token and cfg.twilio_verify_service:
         phone = TwilioVerify(cfg.twilio_account_sid, cfg.twilio_auth_token, cfg.twilio_verify_service)
+    elif kind == "telegram" and channels["telegram"].live:
+        phone = TelegramCode(channels["telegram"], cfg.product_name, chat_of)
     elif kind in ("call", "sms", "whatsapp") and channels[kind].live:
         phone = OwnCode(channels[kind], kind, cfg.product_name)
     elif kind:
@@ -189,6 +206,7 @@ class Codes:
     def __init__(self, cfg: Settings, store: Store, senders: dict[str, Sender | None], secret: bytes, pool):
         self.cfg, self.store, self.senders, self.secret = cfg, store, senders, secret
         self.pool = pool
+        self.on_sent = lambda: None
         self.lock = threading.RLock()
 
     def live(self) -> dict[str, bool]:
@@ -263,6 +281,8 @@ class Codes:
             if not why:
                 try:
                     ref = sender.send(to, code)
+                    if kind == "phone":
+                        self.on_sent()
                 except Problem as exc:
                     why = str(exc)
                 except Exception as exc:
@@ -288,7 +308,7 @@ class Codes:
         with self.lock:
             doc = self._open(ticket)
             if doc["sends"] >= MAX_SENDS:
-                raise Problem("We sent the codes three times. Please close this and start again later.", 429)
+                raise Problem("We sent the codes several times. Please close this and start again later.", 429)
             doc.update(sends=doc["sends"] + 1, tries=0, expires=time.time() + CODE_SECONDS)
             self.store.put("code", doc, 2 * CODE_SECONDS)
         if doc["two_of"]:

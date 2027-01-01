@@ -23,13 +23,18 @@ from datetime import datetime
 from zoneinfo import ZoneInfo
 
 from ownerapp import totp
-from ownerapp.channels import CHANNELS, Channel, Outgoing, build_channels
+from ownerapp.admin import Business
+from ownerapp.channels import CHANNELS, PAID, Channel, Outgoing, Unreachable, build_channels
 from ownerapp.codes import Authenticator, Codes, build_senders, recovery_hash
 from ownerapp.common import NotFound, Problem, acct, digest
+from ownerapp.desk import Desk
+from ownerapp.logs import Logs, scrub
+from ownerapp.payments import Payments
 from ownerapp.phones import SitePhones
 from ownerapp.push import Gone, Pusher, allowed
 from ownerapp.settings import Settings
 from ownerapp.store import Exists, Store, build_store
+from ownerapp.telegram import TelegramBot
 
 log = logging.getLogger(__name__)
 
@@ -47,6 +52,7 @@ PAUSES = (30, 120, 480)
 MAX_SITES = 20
 MAX_CONTACTS = 10
 MAX_CAMERAS_PER_SITE = 64
+NAMES = {"telegram": "Telegram", "call": "Call", "whatsapp": "WhatsApp", "sms": "SMS", "email": "Email"}
 
 
 def label(species: str) -> str:
@@ -84,11 +90,11 @@ def in_hours(minute: int, start: int, end: int) -> bool:
     return start == end or (start <= minute < end if start < end else minute >= start or minute < end)
 
 
-class Service(SitePhones):
+class Service(SitePhones, TelegramBot, Payments, Business, Desk, Logs):
     def __init__(self, cfg: Settings, store: Store | None = None, channels: dict[str, Channel] | None = None):
         self.cfg = cfg
         self.store = store or build_store(cfg)
-        self.channels = channels or build_channels(cfg)
+        self.channels = channels or build_channels(cfg, self.keep_speech)
         self._locks: dict[str, threading.RLock] = defaultdict(threading.RLock)
         self._due: dict[tuple[str, str], float] = {}  # (account, alert) -> when to look at it next
         self.pool = ThreadPoolExecutor(max_workers=8, thread_name_prefix="send")
@@ -96,6 +102,8 @@ class Service(SitePhones):
         self._last_silent_check = time.time() - 15
         self._woken: dict[str, float] = {}
         self._last_awake = 0.0
+        self._up_since, self._snapshot_at, self._metered, self.hits = time.time(), 0.0, time.time(), 0
+        self._start_logs()
         system = self.store.get("system", "keys")
         if not system:
             try:
@@ -105,8 +113,11 @@ class Service(SitePhones):
             system = self.store.get("system", "keys")
         self._link_secret = system["links"].encode()
         self.pusher = Pusher(system["vapid"], cfg.public_url)
-        self.codes = Codes(cfg, self.store, build_senders(cfg, self.channels), self._link_secret, self.pool)
+        if saved := self.store.get("system", "config"):
+            self.use_config(saved)
+        self.codes = Codes(cfg, self.store, build_senders(cfg, self.channels, self.chat_of), self._link_secret, self.pool)
         self.codes.senders["app"] = Authenticator(self._totp_right)
+        self.codes.on_sent = lambda: self.cfg.phone_codes != "telegram" and self.count("codes", sent_code=1)
         for d in self.store.list("due", "due"):
             self._due[(d["account"], d["id"])] = 0.0
 
@@ -225,7 +236,7 @@ class Service(SitePhones):
     def _open_account(self, email: str, password: str, name: str, device: str, staff: bool, phone: str, proved: bool) -> tuple[str, str, str]:
         account_id, recovery = secrets.token_hex(8), self._recovery()
         try:
-            self.store.create("email", {"id": digest(email), "account": account_id})
+            self.store.create("email", {"id": digest(email), "account": account_id, "kind": "email", "ts": time.time()})
         except Exists:
             raise Problem("There is already an account with this email. Sign in instead.") from None
         self.store.put(
@@ -254,6 +265,8 @@ class Service(SitePhones):
     def _account_by_email(self, email: str) -> tuple[str, dict] | None:
         found = self.store.get("email", digest(email.strip().lower()))
         account = found and self.store.get(acct(found["account"]), "account")
+        if account and "kind" not in found:  # from before customers were listed
+            self.store.put("email", {**found, "kind": "email", "ts": account["created"]})
         return (found["account"], account) if account else None
 
     def _new_session(self, account_id: str, device: str = "", proved: bool = False, trust: str = "", recent: bool = False) -> tuple[str, str]:
@@ -282,10 +295,10 @@ class Service(SitePhones):
         """Where codes go. A mobile counts only once it is proved, or a mistyped one would shut the owner out."""
         return {"email": account["email"], "phone": account.get("phone", "") if account.get("phone_ok") else ""}
 
-    def _tell(self, email: str, subject: str, text: str) -> None:
+    def _tell(self, email: str, subject: str, text: str, theirs: bool = True) -> None:
         """A note about a security step, so that the owner notices one they did not take. Only with a real email sender."""
         if self.channels["email"].live:
-            text += "\n\nThis was not you? Use Forgot password in the app at once: it signs out every device."
+            text += "" if not theirs else "\n\nThis was not you? Use Forgot password in the app at once: it signs out every device."
             self.pool.submit(self._tell_now, Outgoing("email", "", email, f"{self.cfg.product_name}: {subject}", text))
 
     def _tell_now(self, msg: Outgoing) -> None:
@@ -329,6 +342,8 @@ class Service(SitePhones):
             if account["failed"] or account.get("totp"):
                 account["failed"] = 0
                 self.store.put(acct(account_id), account)
+            if account.get("suspended"):
+                raise Problem("This account is paused. Please contact us.", 403)
         trust = "" if passed else self._trusted(account_id, known)
         if not passed and not trust:
             self._pass_login(account_id, account, "", ask=True)  # sends the codes and raises, unless in test mode
@@ -342,12 +357,12 @@ class Service(SitePhones):
         return self.codes.require("login", account_id, "", self._addresses(account), recovery=account["recovery"])
 
     # ---------------------------------------------------------------- codes by email and mobile
-    def fresh(self, account_id: str, sid: str) -> None:
+    def fresh(self, account_id: str, sid: str, seconds: int = FRESH_SECONDS) -> None:
         """Before a security step: the codes from email and mobile, unless given on this device in the last minutes."""
         session = self.store.get(acct(account_id), f"session-{sid}")
         if not session:
             raise NotFound
-        if time.time() - session.get("proved", 0) > FRESH_SECONDS:
+        if time.time() - session.get("proved", 0) > seconds:
             account = self._account(account_id)
             to = self._addresses(account)
             if account.get("totp") and not (to["phone"] and self.codes.live()["phone"]):
@@ -402,7 +417,7 @@ class Service(SitePhones):
             old = account["email"]
             if email != old:
                 try:
-                    self.store.create("email", {"id": digest(email), "account": account_id})
+                    self.store.create("email", {"id": digest(email), "account": account_id, "kind": "email", "ts": time.time()})
                 except Exists:
                     raise Problem("There is already an account with this email.") from None
             account.update(email=email, email_ok=time.time() if proved else 0)
@@ -506,6 +521,8 @@ class Service(SitePhones):
         proved = self.codes.require("reset", digest(email.strip().lower()), ticket, to, recovery=found[1]["recovery"] if found else "", proved=False, two_of=True, real=bool(found))
         if not found or (not proved and not hmac.compare_digest(found[1]["recovery"], recovery_hash(recovery))):
             raise Problem("The email or the recovery code is not right.", 401)
+        if found[1].get("suspended"):
+            raise Problem("This account is paused. Please contact us.", 403)
         account_id = found[0]
         with self._locks[account_id]:
             account, code = self._account(account_id), self._recovery()
@@ -538,6 +555,11 @@ class Service(SitePhones):
             account = self._account(account_id)
             if not check_password(password, account["password"]):
                 raise Problem("Your password is not right.")
+            self._erase(account_id, account)
+
+    def _erase(self, account_id: str, account: dict) -> None:
+        with self._locks[account_id]:
+            self._forget_counts(account_id)
             for site in self._sites(account_id):
                 self._drop_devices(site)
             for key in [k for k in self._due if k[0] == account_id]:
@@ -554,17 +576,6 @@ class Service(SitePhones):
         return doc
 
     # ---------------------------------------------------------------- plans
-    def set_plan(self, account_id: str, plan_id: str) -> None:
-        """Test mode: there is no payment provider yet, so the plan changes and no money moves."""
-        plan = self.cfg.plan_by_id.get(plan_id)
-        if not plan:
-            raise NotFound
-        with self._locks[account_id]:
-            active = self._active_cameras(self._sites(account_id))
-            if active > plan["cameras"]:
-                raise Problem(f"{plan['name']} covers {plan['cameras']} active cameras and you have {active}. Switch off {active - plan['cameras']} first.")
-            self.store.put(acct(account_id), {**self._account(account_id), "plan": plan_id, "trial": False, "plan_since": time.time()})
-
     def _plan(self, account: dict) -> dict:
         return self.cfg.plan_by_id.get(account["plan"], self.cfg.plans[0])
 
@@ -674,7 +685,7 @@ class Service(SitePhones):
             raise Problem("Please enter a name.")
         if not channels:
             raise Problem("Choose at least one way to reach them.")
-        if set(channels) - {"email"} and not phone:
+        if set(channels) - {"email", "telegram"} and not phone:
             raise Problem("Please enter a 10-digit mobile number, or one that starts with + and the country code.")
         if "email" in channels and not re.fullmatch(EMAIL, email):
             raise Problem("Please enter a valid email address.")
@@ -684,6 +695,7 @@ class Service(SitePhones):
             if contact_id:
                 if contact_id not in {c["id"] for c in site["contacts"]}:
                     raise NotFound
+                person |= next({k: c.get(k, "") for k in ("telegram", "telegram_name")} for c in site["contacts"] if c["id"] == contact_id)
                 site["contacts"] = [person if c["id"] == contact_id else c for c in site["contacts"]]
             else:
                 if len(site["contacts"]) >= MAX_CONTACTS:
@@ -856,6 +868,8 @@ class Service(SitePhones):
             if not stored:
                 raise NotFound
             was_silent = stored["silent"]
+            if was_silent:
+                self.count(account_id, now, down=now - stored["last_seen"])
             stored.update({k: body[k] for k in ("battery", "charging", "temp_c") if body.get(k) is not None})
             stored.update(last_seen=now, silent=False, version=body.get("app_version") or stored["version"])
             self.store.put("device", stored)
@@ -1019,6 +1033,10 @@ class Service(SitePhones):
             "test": False, "late": False, "status": status, "step": 0, "round": 1, "next_at": None, "messages": [], "closed_by": "", "closed_at": None,
             **{("type" if k == "kind" else k): v for k, v in extra.items()},
         }
+        if self._account(account_id).get("suspended"):
+            a["status"] = status = "paused"
+        if a["type"] == "detection" and not a["test"]:
+            self.count(account_id, ts, alerts=1)
         if status in ("open", "info"):
             a["push"] = self._push(account_id)
             urgent = a["species"] in BIG_ANIMALS or a["test"] or not a["push"]
@@ -1084,6 +1102,10 @@ class Service(SitePhones):
         if abs(now - self._last_silent_check) >= 60:
             self._last_silent_check = now
             self.find_silent(now)
+        if now - self._metered >= 300:
+            self._metered = now
+            self.meter(now)
+            self.save_notes(now)
         if self._due and self.cfg.public_url.startswith("https://") and now - self._last_awake > 60:
             self._last_awake = now  # a free server sleeps when nobody visits: not in the middle of an alert
             self.pool.submit(self._stay_awake)
@@ -1110,6 +1132,7 @@ class Service(SitePhones):
                     m["status"] = "queued"  # cut off by a restart: twice is better than never
                 if m["status"] == "queued" and a["status"] in ("confirmed", "false"):
                     m["status"] = "cancelled"
+            was = a["status"]
             if a["status"] == "open" and a["next_at"] is not None:
                 current = [m for m in a["messages"] if m["step"] == a["step"] and m["round"] == a["round"]]
                 all_failed = bool(current) and all(m["status"] in ("failed", "cancelled") for m in current)
@@ -1122,6 +1145,8 @@ class Service(SitePhones):
                                 a["status"] = "unanswered"
                         else:
                             a["status"] = "unanswered"
+            if was != a["status"] and not a["test"]:
+                self.count(account_id, a["ts"], unanswered=1)
             due = [m for m in a["messages"] if m["status"] == "queued" and m["at"] <= now]
             people = {c["id"]: c for c in site["contacts"]}
             for m in due:
@@ -1129,7 +1154,7 @@ class Service(SitePhones):
                 m["at"] = now
             due = [m for m in due if m["status"] == "sending"]
             self._save_alert(account_id, a)
-            photo = self.alert_photo(account_id, alert_id, 0) if due and a["photos"] and any(m["channel"] == "email" for m in due) else None
+            photo = self.alert_photo(account_id, alert_id, 0) if due and a["photos"] and any(m["channel"] in ("email", "telegram") for m in due) else None
             waiting = [m["at"] + (STUCK_SECONDS if m["status"] == "sending" else 0) for m in a["messages"] if m["status"] in ("queued", "sending")]
             if a["status"] == "open" and a["next_at"] is not None:
                 waiting.append(a["next_at"])
@@ -1143,11 +1168,22 @@ class Service(SitePhones):
     def _send(self, account_id: str, a: dict, site: dict, m: dict, person: dict, photo: bytes | None) -> None:
         channel = self.channels[m["channel"]]
         try:
+            if m["channel"] in PAID and channel.live and self.billing(self._account(account_id))["state"] == "over":
+                raise Unreachable("Not sent: the plan is not paid")
             subject, text = self.message_text(account_id, a, site, person["id"])
-            channel.send(Outgoing(m["channel"], person["phone"], person["email"], subject, text, photo))
+            when = datetime.fromtimestamp(a["ts"], ZoneInfo(site["timezone"])).strftime("%d %b, %I:%M %p")
+            health = a["type"] == "health"
+            facts = {"place": site["name"] if health else f"{site['name']}, {a['camera']}", "time": when, "text": a["text"], "what": ("Test: " if a["test"] else "") + label(a["species"]), "link": text.rsplit("\n", 1)[-1]}
+            buttons = self.alert_buttons(account_id, a, person["id"]) if a["status"] == "open" else []
+            channel.send(Outgoing(m["channel"], person["phone"], person["email"], subject, text, photo, person.get("telegram", ""), "message" if health else "alert", facts, buttons))
             result = {"status": "sent" if channel.live else "test", "error": ""}
+            self.count(account_id, **{f"{result['status']}_{m['channel']}": 1})
+        except Unreachable as exc:
+            result = {"status": "failed", "error": str(exc)}
         except Exception as exc:  # any provider failure: retry, then give up on this channel
-            log.warning("Alert %s: %s attempt %d failed: %s", a["id"], m["channel"], m["attempts"] + 1, exc)
+            log.info("Alert %s: %s attempt %d failed: %s", a["id"], m["channel"], m["attempts"] + 1, exc)
+            self.note("server", "sending", f"{NAMES[m['channel']]}: {scrub(exc)}", account_id=account_id)
+            self.count(account_id, **{f"failed_{m['channel']}": 1})
             result = {"status": "queued" if m["attempts"] + 1 < self.cfg.send_attempts else "failed", "error": f"{exc}"[:200]}
         try:
             with self._locks[account_id]:
@@ -1227,6 +1263,10 @@ class Service(SitePhones):
             a = self.alert(account_id, alert_id)
             if a["type"] != "detection":
                 raise NotFound
+            if not a["test"]:
+                old = a["status"] if a["status"] in ("confirmed", "false") and a["status"] != status else ""
+                if a["status"] != status:
+                    self.count(account_id, a["ts"], **{status: 1}, **({old: -1} if old else {}))
             a.update(status=status, closed_by=by, closed_at=time.time(), next_at=None)
             self._save_alert(account_id, a)
             if (account_id, alert_id) in self._due:
@@ -1282,6 +1322,7 @@ class Service(SitePhones):
             "now": now,
             "account": {"name": account["name"], "email": account["email"], "plan": account["plan"], "trial": account["trial"], "two_step": bool(account.get("totp")), "staff": bool(account.get("staff")),
                         "phone": account.get("phone", ""), "email_ok": bool(account.get("email_ok")), "phone_ok": bool(account.get("phone_ok"))},
+            "plan": {**self._plan(account), **self.price(self._plan(account))}, "billing": self.billing(account, now), "payments": self.store.list(acct(account_id), "payment", limit=12),
             "needs_setup": self.needs_setup(),
             "usage": {"alerts": self._usage(account_id)["alerts"], "cameras": self._active_cameras(self._sites(account_id))},
             "sites": sites,
@@ -1298,7 +1339,13 @@ class Worker(threading.Thread):
         self._stop_event = threading.Event()
 
     def stop(self) -> None:
+        """Azure puts the server to sleep every few minutes: what was measured since is saved first."""
         self._stop_event.set()
+        try:
+            self.service.meter(time.time())
+            self.service.save_notes(time.time())
+        except Exception:
+            log.exception("Last numbers not saved")
 
     def run(self) -> None:
         while not self._stop_event.wait(self.every):

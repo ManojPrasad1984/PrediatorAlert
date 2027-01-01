@@ -542,7 +542,7 @@ def test_every_address_refuses_another_customer(owner, svc):
     alert, person = detect(phone)["id"], contact(owner)
     s = state(owner)["sites"][0]
     session = owner.get("/api/sessions").json()["sessions"][0]["id"]
-    ids = {"site": owner.site, "device": s["devices"][0]["id"], "camera": s["cameras"][0]["id"], "contact": person, "alert": alert, "session": session, "recorder": "r1", "invite": "0" * 16, "n": "0"}
+    ids = {"site": owner.site, "device": s["devices"][0]["id"], "camera": s["cameras"][0]["id"], "contact": person, "alert": alert, "session": session, "customer": "0" * 16, "recorder": "r1", "invite": "0" * 16, "n": "0"}
     bodies = {
         "answer": {"answer": "false"}, "edit_site": {"name": "Taken"}, "edit_camera": {"active": False}, "edit_phone": {"name": "Taken"}, "save_recorder": {"host": "10.0.0.1", "login": SEALED},
         "command": {"type": "search"}, "link_code": {"replaces": ids["device"]},
@@ -835,7 +835,8 @@ def test_large_photo_and_delete_everything(owner, svc):
     assert owner.post("/api/delete-account", json={"password": "long enough"}).status_code == 200
     assert phone.post("/v1/heartbeat", json={}).status_code == 401
     account = [k for k in (svc.store.c.d if isinstance(svc.store, CosmosStore) else [r[:2] for r in svc.store._run("SELECT pk,id FROM docs")])]
-    assert {pk for pk, _ in account} == {"system", "device"}
+    assert {pk for pk, _ in account} == {"system", "device", "days"}
+    assert all(set(d["by"]) == {"gone"} for d in svc.store.list("days", "day"))  # a count that belongs to nobody
     left = [svc.store.get(*k) for k in account if k[0] == "device"]  # only what tells the phone to forget its cameras
     assert all(d.keys() <= {"id", "kind", "ts", "hash", "pk", "ttl"} for d in left), left
 
@@ -1055,3 +1056,340 @@ def test_codes_before_a_recorder_login_or_the_end_of_the_watch(svc, live, woken)
     assert c.patch(at, json={"watching": False}).json()["need"] == "verify"
     assert c.patch(at, json={"watching": True}).status_code == 200
     assert c.post(at + "/commands", json={"type": "search"}).status_code == 200
+
+
+# ---------------------------------------------------------------- our own area: settings, customers, reports, logs
+TOKEN = "123456789:" + "A" * 35
+
+
+@pytest.fixture
+def us(svc):
+    """Our own account, with the free second step on."""
+    svc.cfg.signup_code = "setup"
+    c = door(svc)
+    assert c.post("/api/signup", json={"email": "me@b.in", "password": "long enough", "name": "Us", "code": "setup"}).status_code == 200
+    c.id = svc._account_by_email("me@b.in")[0]
+    assert c.get("/api/business").json()["need"] == "two_step"
+    secret = c.post("/api/two-step/start").json()["secret"]
+    c.post("/api/two-step/on", json={"code": totp.code_at(secret, int(time.time() // 30) - 1)})
+    token = c.cookies["watchdog"].split(".")[1]
+    r = c.get("/api/business").json()
+    assert r["need"] == "verify"
+    assert c.post("/api/verify", json={"ticket": r["ticket"], "app": totp.code_at(secret, int(time.time() // 30))}).status_code == 200
+    c.sid, svc.cfg.signup_code = token, ""
+    return c
+
+
+@pytest.fixture
+def customer(svc, us):
+    c = door(svc)
+    assert c.post("/api/signup", json={"email": "c@b.in", "password": "long enough", "name": "Ravi", "phone": "9876543210"}).status_code == 200
+    c.site = c.post("/api/sites", json={"name": "Farm"}).json()["id"]
+    c.id = svc._account_by_email("c@b.in")[0]
+    return c
+
+
+@pytest.fixture
+def net(monkeypatch):
+    """Stands in for every provider on the internet, and keeps what it was sent."""
+    calls, answers = [], {}
+
+    def fake(url, body, headers=None, auth=None, as_json=False, name=""):
+        calls.append({"url": url, "body": body, "auth": auth, "headers": headers or {}})
+        for part, answer in answers.items():
+            if part in url:
+                if isinstance(answer, Exception):
+                    raise answer
+                return answer
+        return {"result": {}}
+
+    for m in ("channels", "payments", "codes"):
+        monkeypatch.setattr(f"ownerapp.{m}.post", fake, raising=False)
+    return calls, answers
+
+
+def put(us, **values):
+    return us.put("/api/business", json={"values": values})
+
+
+def test_business_area_is_closed_to_customers(us, customer, svc):
+    for route in all_routes(us.app):
+        if route.path.startswith("/api/business"):
+            for method in route.methods - {"HEAD"}:
+                body = {"values": {"product_name": "X"}, "what": "pause", "on": True}
+                r = customer.request(method, route.path.format(customer=us.id), json=body)
+                assert r.status_code == 404, (method, route.path)
+    assert svc.cfg.product_name == "WatchDog"
+    assert us.post(f"/api/business/customers/{us.id}", json={"what": "delete", "value": "me@b.in"}).status_code == 404  # not ourselves
+
+
+def test_keys_are_locked_and_never_shown(us, svc, net):
+    _, answers = net
+    answers["getMe"] = {"result": {"username": "our_bot"}}
+    svc.cfg.public_url = "https://app.example"
+    svc.cfg.config_key = "k" * 40
+    r = put(us, telegram_token=TOKEN, razorpay_key_secret="very-secret", razorpay_key_id="rzp_1", gst_percent=18)
+    assert r.status_code == 200, r.text
+    assert r.json()["bot"] == "our_bot" and r.json()["live"]["telegram"] and r.json()["keys"]["telegram_token"]["set"]
+    for shown in (r.text, us.get("/api/business").text, us.get("/api/config").text, json.dumps(svc.store.get("system", "config"))):
+        assert TOKEN not in shown and "very-secret" not in shown
+    again = Service(Settings(public_url="https://app.example", config_key="k" * 40), svc.store)
+    assert again.cfg.telegram_token == TOKEN and again.cfg.gst_percent == 18 and again.channels["telegram"].live
+    assert put(us, gst_percent=5).status_code == 200 and put(us, gst_percent=18).status_code == 200
+    lost = Service(Settings(public_url="https://app.example", config_key="other"), svc.store)  # the key was changed
+    assert lost.cfg.telegram_token == "" and not lost.channels["telegram"].live and lost.cfg.gst_percent == 18
+    assert put(us, telegram_token="").json()["live"]["telegram"] is False  # taken out again
+    svc.cfg.config_key = ""  # saved without a key of its own, then the server gets one
+    put(us, telegram_token=TOKEN)
+    assert Service(Settings(public_url="https://app.example", config_key="new"), svc.store).cfg.telegram_token == TOKEN
+
+
+def test_wrong_settings_change_nothing(us, svc, net):
+    _, answers = net
+    svc.cfg.public_url = "https://app.example"
+    answers["getMe"] = RuntimeError("Telegram refused (401): Unauthorized")
+    before = us.get("/api/business").json()
+    bad = [
+        {"telegram_token": TOKEN}, {"telegram_token": "nonsense"}, {"gst_percent": 99}, {"call_provider": "nobody"}, {"payments": "razorpay"}, {"config_key": "x"}, {"store": "x"},
+        {"sms_alert": "{what.__class__}"}, {"sms_alert": "{cfg}"}, {"site_app_url": "javascript:1"}, {"trial_plan": "none"}, {"plans_json": []}, {"cost_sms": "cheap"}, {},
+        {"plans_json": [{"id": "basic", "name": "Basic", "price": 1, "cameras": 1, "alerts": 1}]},  # takes plans away from customers
+    ]
+    for values in bad:
+        assert put(us, **values).status_code == 422, values
+    after = us.get("/api/business").json()
+    assert after == before and not svc.channels["telegram"].live
+
+
+def test_plans_and_prices(us, customer, svc):
+    plans = us.get("/api/business").json()["values"]["plans_json"]
+    plans[0].update(price=349)
+    plans[2]["hidden"] = True
+    assert put(us, plans_json=[*plans, {"name": "Giant", "price": 9000, "cameras": 90, "alerts": 900}], gst_percent=18).status_code == 200
+    shown = customer.get("/api/config").json()["plans"]
+    assert [p["name"] for p in shown] == ["Basic", "Intermediate", "Giant"] and shown[0]["price"] == 349 and shown[0]["total"] == 411.82
+    assert customer.post("/api/plan", json={"plan": "advance"}).status_code == 404
+    assert customer.post("/api/plan", json={"plan": shown[2]["id"]}).status_code == 200
+
+
+def test_every_provider_gets_what_it_wants(us, customer, svc, net):
+    calls, _ = net
+    svc.cfg.public_url = "https://app.example"
+    customer.post("/api/phone", json={"phone": "9876543210"})
+    us.post("/api/phone", json={"phone": "9876500000"})
+    put(us, call_provider="exotel", sms_provider="exotel", whatsapp_provider="meta", exotel_sid="ex1", exotel_key="k", exotel_token="t", exotel_from_number="080", exotel_flow="77",
+        exotel_sms_from="WDOG", dlt_entity="1", dlt_message="2", meta_phone_id="55", meta_token="mt", meta_wa_message="note")
+    for way in ("call", "sms", "whatsapp"):
+        r = us.post("/api/business/test", json={"what": way})
+        assert r.status_code == 200, r.text
+    call, sms, wa = calls[-3:]
+    assert "Calls/connect" in call["url"] and call["auth"] == ("k", "t") and call["body"]["From"] == "+919876500000"
+    spoken = door(svc).get(f"/hooks/exotel?CustomField={call['body']['CustomField']}")
+    assert spoken.status_code == 200 and "test" in spoken.text and door(svc).get("/hooks/exotel?CustomField=" + "0" * 32).status_code == 404
+    assert sms["body"]["DltEntityId"] == "1" and sms["body"]["DltTemplateId"] == "2" and "This is a test" in sms["body"]["Body"]
+    assert wa["url"].endswith("/55/messages") and wa["body"]["template"]["name"] == "note"
+    put(us, call_provider="twilio", twilio_account_sid="AC1", twilio_auth_token="tt", twilio_from_number="+1555")
+    us.post("/api/business/test", json={"what": "call"})
+    assert "api.twilio.com" in calls[-1]["url"] and "Twiml" in calls[-1]["body"]
+    assert us.post("/api/business/test", json={"what": "email"}).status_code == 422  # off
+
+
+def hook(svc, update, secret=None):
+    return door(svc).post("/hooks/telegram", json=update, headers={"X-Telegram-Bot-Api-Secret-Token": svc.hook_secret() if secret is None else secret})
+
+
+def private(user, **kw):
+    return {"message": {"from": {"id": user, "first_name": "Ravi"}, "chat": {"id": user, "type": "private"}, **kw}}
+
+
+def test_telegram_from_the_link_to_the_answer(us, customer, svc, net):
+    calls, answers = net
+    answers["getMe"] = {"result": {"username": "our_bot"}}
+    svc.cfg.public_url = "https://app.example"
+    assert put(us, telegram_token=TOKEN).status_code == 200
+    me = customer.post(f"/api/sites/{customer.site}/contacts", json={"name": "Ravi", "channels": ["telegram"]})
+    assert me.status_code == 200, me.text
+    url = customer.post(f"/api/sites/{customer.site}/contacts/{me.json()['id']}/telegram").json()["url"]
+    start = url.split("start=")[1]
+    assert url.startswith("https://t.me/our_bot?start=") and len(start) <= 64
+    assert hook(svc, private(7, text="/start " + start), secret="wrong").status_code == 404
+    hook(svc, private(7, text="/start " + start[:-1] + ("0" if start[-1] != "0" else "1")))
+    who = lambda: state(customer)["sites"][0]["contacts"][0]
+    assert not who().get("telegram")
+    hook(svc, private(7, text="/start " + start))
+    assert who()["telegram"] == 7
+    hook(svc, private(8, text="/start " + start))  # the link was passed on
+    assert who()["telegram"] == 7 and "already" in calls[-1]["body"]["text"]
+    phone = link(customer)
+    beat(phone, "c1")
+    n = len(calls)
+    alert = detect(phone)["id"]
+    svc.tick()
+    sent = [c for c in calls[n:] if "sendPhoto" in c["url"]]
+    assert len(sent) == 1 and JPEG in sent[0]["body"]
+    data = "n" + customer.id + alert.removeprefix("alert-") + who()["id"]
+    assert data.encode() in sent[0]["body"]
+    press = lambda user: hook(svc, {"callback_query": {"id": "q", "from": {"id": user}, "data": data, "message": {"message_id": 1, "chat": {"id": user}}}})
+    press(8)
+    assert state(customer)["alerts"][0]["status"] == "open"
+    press(7)
+    assert state(customer)["alerts"][0]["status"] == "false" and state(customer)["alerts"][0]["closed_by"] == "Ravi"
+    # Codes: only for the number that the person's own Telegram shows
+    put(us, phone_codes="telegram")
+    hook(svc, private(9, contact={"user_id": 1, "phone_number": "919876543210"}))
+    assert svc.chat_of("+919876543210") == ""
+    hook(svc, private(9, contact={"user_id": 9, "phone_number": "919876543210"}))
+    r = customer.post("/api/phone", json={"phone": "9876543210"})
+    assert r.json()["need"] == "verify" and not r.json()["failed"] and calls[-1]["body"]["chat_id"] == 9
+
+
+def test_payment_once_and_what_stops_without_it(us, customer, svc, net):
+    calls, answers = net
+    svc.cfg.public_url = "https://app.example"
+    assert put(us, payments="razorpay", razorpay_key_id="k", razorpay_key_secret="s", razorpay_webhook_secret="hook", gst_percent=18).status_code == 200
+    assert state(customer)["billing"]["state"] == "paid" and state(customer)["billing"]["trial"]
+    answers["payment_links"] = {"id": "plink_1", "short_url": "https://rzp.io/x"}
+    assert customer.post("/api/plan", json={"plan": "basic"}).json()["pay"] == "https://rzp.io/x"
+    ref = calls[-1]["body"]["reference_id"]
+    assert calls[-1]["body"]["amount"] == 35282 and state(customer)["account"]["plan"] == "intermediate"
+    answers["payment_links"] = {"status": "created", "reference_id": ref, "amount_paid": 0}
+    door(svc).get(f"/paid?razorpay_payment_link_reference_id={ref}&razorpay_payment_link_status=paid", follow_redirects=False)
+    assert state(customer)["account"]["plan"] == "intermediate"  # only said so
+    answers["payment_links"] = {"status": "paid", "reference_id": ref, "amount_paid": 35282}
+    body = json.dumps({"payload": {"payment_link": {"entity": {"reference_id": ref}}}})
+    import hashlib
+    import hmac
+
+    sign = hmac.new(b"hook", body.encode(), hashlib.sha256).hexdigest()
+    assert door(svc).post("/hooks/razorpay", content=body, headers={"X-Razorpay-Signature": "0" * 64}).status_code == 404
+    for _ in range(2):
+        assert door(svc).post("/hooks/razorpay", content=body, headers={"X-Razorpay-Signature": sign}).status_code == 200
+    s = state(customer)
+    assert s["account"]["plan"] == "basic" and len(s["payments"]) == 1 and 29 * 86400 < s["billing"]["until"] - time.time() < 31 * 86400
+    assert us.get("/api/business/report").json()["sum"]["income"] == 352.82
+    # Two months later nothing was paid: what costs money stops, the free ways go on
+    put(us, sms_provider="twilio", twilio_account_sid="AC1", twilio_auth_token="tt", twilio_from_number="+1555")
+    account = svc._account(customer.id)
+    svc.store.put(f"a:{customer.id}", {**account, "paid_until": time.time() - 8 * 86400})
+    contact(customer, channels=("sms",))
+    phone = link(customer)
+    beat(phone, "c1")
+    detect(phone)
+    svc.tick()
+    assert state(customer)["billing"]["state"] == "over" and "not paid" in state(customer)["alerts"][0]["messages"][0]["error"]
+    assert us.post(f"/api/business/customers/{customer.id}", json={"what": "days", "value": "10"}).status_code == 200
+    assert state(customer)["billing"]["state"] == "paid"
+
+
+def test_customers_are_seen_without_private_things_and_controlled(us, customer, svc):
+    phone = link(customer)
+    beat(phone, "c1")
+    phone.post("/v1/camera-photo?camera=c1", content=JPEG)
+    contact(customer, name="Secret Guard", phone="9999900000")
+    detect(phone)
+    seen = us.get("/api/business/customers").json()["customers"]
+    assert [(c["email"], c["phones"], c["cameras"], c["alerts"]) for c in seen] == [("c@b.in", 1, 1, 1)]
+    one = us.get(f"/api/business/customers/{customer.id}")
+    assert one.json()["sites"][0]["people"] == 1
+    for text in (one.text, json.dumps(seen)):
+        assert "98765" not in text and "99999" not in text and "Secret Guard" not in text and "password" not in text
+    do = lambda what, value="": us.post(f"/api/business/customers/{customer.id}", json={"what": what, "value": value})
+    assert do("plan", "advance").status_code == 200 and state(customer)["account"]["plan"] == "advance"
+    assert do("pause").status_code == 200 and customer.get("/api/state").status_code == 401
+    log_in = {"email": "c@b.in", "password": "long enough"}
+    assert customer.post("/api/login", json=log_in).status_code == 403
+    assert customer.post("/api/login", json={**log_in, "password": "wrong one!"}).status_code == 401  # says nothing to strangers
+    beat(phone, "c1")
+    detect(phone, species="tiger")
+    svc.tick()
+    assert svc.alerts(customer.id)[0]["status"] == "paused" and svc.alerts(customer.id)[0]["messages"] == []
+    assert do("resume").status_code == 200 and customer.post("/api/login", json=log_in).status_code == 200
+    assert do("delete", "someone@b.in").status_code == 422
+    assert do("delete", "c@b.in").status_code == 200 and customer.get("/api/state").status_code == 401
+    assert us.get("/api/business/customers").json()["customers"] == []
+    report = us.get("/api/business/report").json()
+    assert report["sum"]["alerts"] == 2 and "c@b.in" not in json.dumps(report)  # counted, but nobody's any more
+    assert [d["what"] for d in report["deeds"]][:3] == ["delete", "resume", "pause"]
+
+
+def test_report_and_forecast(us, customer, svc):
+    phone = link(customer)
+    beat(phone, "c1")
+    a, b = detect(phone)["id"], detect(phone, species="tiger")["id"]
+    for answer in ("false", "confirmed", "confirmed"):
+        customer.post(f"/api/alerts/{a}", json={"answer": answer})
+    customer.post(f"/api/alerts/{b}", json={"answer": "false"})
+    now = time.time()
+    device = svc.store.list("device", "device")[0]
+    svc.store.put("device", {**device, "silent": True, "last_seen": now - 7200})
+    beat(phone, "c1")
+    r = us.get("/api/business/report").json()
+    assert (r["sum"]["alerts"], r["sum"]["confirmed"], r["sum"]["false"], r["sum"]["down_hours"]) == (2, 1, 1, 2.0)
+    assert len(r["days"]) == 30 and not r["forecast"]["enough"] and "months" not in r["forecast"]
+    svc._up_since = now - 600
+    svc.meter(now)
+    azure = us.get("/api/business/report").json()["forecast"]["azure"]
+    assert azure["hours"] == 5.0 and azure["requests"] > 0
+    put(us, cost_sms="0.25")
+    svc.count(customer.id, test_sms=100, test_call=3)
+    for i in range(40):  # one more customer every second day
+        day = now - i * 86400
+        svc._count("day-" + __import__("ownerapp.logs", fromlist=["x"]).day_of(day), "", {}, size={"customers": 30 - i // 2})
+    f = svc.forecast({"customers": 30, "income": 6000, "phones": 30}, now)
+    assert f["enough"] and [m["likely"] for m in f["months"]] == pytest.approx([45, 60, 75], abs=2) and f["months"][0]["low"] < 45 < f["months"][0]["high"]
+    assert f["cost"] == 25 and f["cost_unknown"] == ["call"]
+
+
+def test_logs_hold_nothing_private(us, customer, svc):
+    from ownerapp.logs import scrub
+
+    dirty = "Failed for ravi@b.in at rtsp://admin:pass@192.168.0.11:554/x from 192.168.0.11 call +91 98765 43210 key 8f3a9c0d1e2f3a4b5c6d at RtspSource.kt:156"
+    clean = scrub(dirty)
+    assert "RtspSource.kt:156" in clean and not any(x in clean for x in ("ravi", "pass", "192.168", "98765", "8f3a"))
+    phone = link(customer)
+    log = [{"id": "a", "ts": 1, "kind": "crash", "text": dirty, "n": 2}, {"id": "b", "kind": "stats", "data": {"checks": 100, "check_ms": 400, "temp_max": 41, "x": 5, "battery_min": "no"}}, "junk", {"id": "c", "kind": "odd", "text": "x"}]
+    for _ in range(2):  # our first answer got lost
+        assert phone.post("/v1/heartbeat", json={"api": 2, "log": log, "phone": {"model": "realme P1 5G"}, "app_version": "0.4"}).status_code == 200
+    customer.post("/api/log", json={"text": "TypeError at app.js:10"})
+    try:
+        raise ValueError("ravi@b.in")
+    except ValueError:
+        from ownerapp.web import Catcher
+
+        record = __import__("logging").getLogger("ownerapp.x").makeRecord("x", 40, "f", 1, "Alert %s failed", ("ravi@b.in",), __import__("sys").exc_info())
+        Catcher(svc).emit(record)
+    text = us.get("/api/business/logs").text
+    got = json.loads(text)
+    assert sorted((e["source"], e["n"], e["customers"]) for e in got["entries"]) == [("server", 1, 0), ("site phone", 2, 1), ("web app", 1, 1)]
+    assert got["phones"] == [{"model": "realme P1 5G", "version": "0.4", "phone_days": 1, "check_ms": 400, "checks": 100, "temp_max": 41}]
+    assert "ravi" not in text and customer.id not in text
+    for i in range(400):
+        svc.note("web app", "error", f"Error {chr(65 + i % 26)}{chr(65 + i // 26)}")
+    svc.save_notes(time.time())
+    assert len(svc.store.list("log", "log")) <= 302
+
+
+def test_summary_for_suggestions_is_read_only_and_nameless(us, customer, svc):
+    assert us.get("/v1/summary").status_code == 404
+    key = us.post("/api/business/summary-key", json={"on": True}).json()["key"]
+    r = us.get("/v1/summary", headers={"Authorization": f"Bearer {key}"})
+    assert r.status_code == 200 and r.json()["now"]["customers"] == 1
+    for private_thing in ("c@b.in", "Ravi", "Farm", customer.id, "me@b.in"):
+        assert private_thing not in r.text
+    assert us.get("/api/business").json()["summary"] and key not in us.get("/api/business").text
+    us.post("/api/business/summary-key", json={"on": False})
+    assert us.get("/v1/summary", headers={"Authorization": f"Bearer {key}"}).status_code == 404
+
+
+def test_camera_test_and_lock(owner, svc, woken):
+    code = owner.post(f"/api/sites/{owner.site}/link-code").json()["code"]
+    phone = TestClient(owner.app)
+    phone.headers["Authorization"] = "Bearer " + phone.post("/v1/link", json={"code": code, "api": 2}).json()["key"]
+    d = state(owner)["sites"][0]["devices"][0]["id"]
+    at = f"/api/sites/{owner.site}/devices/{d}"
+    owner.post(at + "/cameras", json={"recorder": ""})
+    beat(phone, api=2, rev=0, cameras=[{"id": "own-0", "name": "x", "state": "live"}])
+    beat(phone, api=2, rev=0, load_test=True, cameras=[{"id": "own-0", "name": "x", "state": "connecting"}])
+    s = state(owner)["sites"][0]
+    assert s["cameras"][0]["state"] == "live" and s["devices"][0]["load_test"] and s["devices"][0]["lock"]
+    owner.patch(at, json={"lock": False})
+    assert beat(phone, api=2, rev=0)["settings"]["lock"] is False

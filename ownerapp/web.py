@@ -1,7 +1,9 @@
 """HTTP: the owner app and its JSON calls (/api), what site phones send (/v1), and the page behind an alert link (/a)."""
 
+import hmac
 import html
 import json
+import logging
 import re
 import time
 from collections import defaultdict, deque
@@ -12,15 +14,17 @@ from typing import Annotated, Literal
 from zoneinfo import ZoneInfo
 
 import segno
-from fastapi import Depends, FastAPI, File, Form, Header, Request, Response, UploadFile
+from fastapi import Depends, FastAPI, File, Form, Header, Query, Request, Response, UploadFile
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse
 from pydantic import BaseModel, Field, ValidationError
 
 from ownerapp import __version__
+from ownerapp.logs import Catcher
 from ownerapp.service import PAUSES, SESSION_SECONDS, TRUST_SECONDS, NotFound, Problem, Service, Worker, label
 from ownerapp.settings import Settings
 
+log = logging.getLogger(__name__)
 WEB = Path(__file__).parent / "web"
 COOKIE = "watchdog"
 DEVICE_COOKIE = "watchdog_device"  # says that the codes were given on this device before; worth nothing without the password
@@ -127,7 +131,7 @@ class Contact(BaseModel):
     phone: Annotated[str, Field(max_length=25)] = ""
     email: Text = ""
     step: int = Field(1, ge=1, le=5)
-    channels: list[Literal["call", "whatsapp", "sms", "email"]]
+    channels: list[Literal["telegram", "call", "whatsapp", "sms", "email"]]
 
 
 class Answer(BaseModel):
@@ -136,6 +140,27 @@ class Answer(BaseModel):
 
 class Plan(BaseModel):
     plan: Short
+
+
+class Values(BaseModel):
+    values: dict[Annotated[str, Field(max_length=40)], str | int | list[dict]] = Field(max_length=80)
+
+
+class Do(BaseModel):
+    what: Literal["pause", "resume", "plan", "days", "sign-out", "delete"]
+    value: Text = ""
+
+
+class Trouble(BaseModel):
+    text: Annotated[str, Field(max_length=300)]
+
+
+class On(BaseModel):
+    on: bool
+
+
+class What(BaseModel):
+    what: Annotated[str, Field(max_length=20)]
 
 
 class Push(BaseModel):
@@ -249,6 +274,8 @@ class Heartbeat(BaseModel):
     wifi_dbm: int | None = Field(None, ge=-200, le=50)
     network: Word | None = None
     since_start: int | None = Field(None, ge=0)
+    load_test: bool = False
+    log: list | None = None  # looked at one by one, so that a strange entry can't stop a phone from reporting
     problems: list[Health] | None = Field(None, max_length=100)
     app_version: Annotated[str, Field(max_length=40)] = ""
 
@@ -274,6 +301,7 @@ class PhoneEdit(BaseModel):
     name: Short | None = None
     watching: bool | None = None
     sharp: bool | None = None
+    lock: bool | None = None
     alarm_here: bool | None = None
 
 
@@ -347,6 +375,9 @@ def create_app(cfg: Settings | None = None, service: Service | None = None, work
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
+        catcher, loggers = Catcher(svc), [logging.getLogger(n) for n in ("ownerapp", "uvicorn.error")]
+        for x in loggers:
+            x.addHandler(catcher)
         w = Worker(svc) if worker else None
         if w:
             w.start()
@@ -354,6 +385,8 @@ def create_app(cfg: Settings | None = None, service: Service | None = None, work
         if w:
             w.stop()
             w.join(timeout=30)
+        for x in loggers:
+            x.removeHandler(catcher)
 
     app = FastAPI(title="Owner app", version=__version__, lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
 
@@ -365,6 +398,7 @@ def create_app(cfg: Settings | None = None, service: Service | None = None, work
     @app.middleware("http")
     async def guard(request: Request, call_next):
         path, method = request.url.path, request.method
+        svc.hits += 1
         response = None
         if method not in ("GET", "HEAD"):
             size = request.headers.get("content-length", "0" if method == "DELETE" else "")
@@ -405,6 +439,17 @@ def create_app(cfg: Settings | None = None, service: Service | None = None, work
         svc.fresh(*u)
         return u
 
+    def ours(request: Request) -> tuple[str, str]:
+        u = user(request)
+        svc.enter(*u)
+        return u
+
+    def ours_change(request: Request) -> tuple[str, str]:
+        u = user(request)
+        svc.enter(*u, change=True)
+        return u
+
+    Ours, OursChange = Annotated[tuple[str, str], Depends(ours)], Annotated[tuple[str, str], Depends(ours_change)]
     Fresh = Annotated[tuple[str, str], Depends(fresh)]
     Proof = Annotated[str, Header(alias="X-Ticket", max_length=80)]
 
@@ -425,7 +470,8 @@ def create_app(cfg: Settings | None = None, service: Service | None = None, work
     @app.get("/api/config")
     def config() -> dict:
         return {
-            "product": cfg.product_name, "plans": cfg.plans, "invite": bool(cfg.signup_code), "setup": svc.needs_setup(), "pauses": PAUSES, "payments": "test", "site_app_url": cfg.site_app_url,
+            "product": cfg.product_name, "plans": [{**p, **svc.price(p)} for p in cfg.plans if not p.get("hidden")], "business": {"name": cfg.business_name, "gstin": cfg.gstin, "gst": cfg.gst_percent},
+            "telegram": svc.bot_name(), "codes_by": cfg.phone_codes if svc.codes.live()["phone"] else "", "invite": bool(cfg.signup_code), "setup": svc.needs_setup(), "pauses": PAUSES, "payments": "razorpay" if svc.paying() else "test", "site_app_url": cfg.site_app_url,
             "live": {name: ch.live for name, ch in svc.channels.items()}, "codes": svc.codes.live(), "push_key": svc.pusher.public,
             "app_first": cfg.app_first_seconds, "confirm": cfg.confirm_seconds, "retention": cfg.retention_days,
         }
@@ -556,7 +602,59 @@ def create_app(cfg: Settings | None = None, service: Service | None = None, work
 
     @app.post("/api/plan")
     def plan(u: User, b: Plan) -> dict:
-        svc.set_plan(u[0], b.plan)
+        limit.check("plan", u[0], 20, 3600)
+        return {"ok": True, **svc.choose_plan(u[0], b.plan)}
+
+    # ---------------------------------------------------------------- the business page, for us only
+    @app.get("/api/business")
+    def business(u: Ours) -> dict:
+        return svc.business_view(u[0])
+
+    @app.put("/api/business")
+    def save_business(u: OursChange, b: Values) -> dict:
+        return svc.save_business(u[0], b.values)
+
+    @app.post("/api/business/test")
+    def try_out(u: Ours, b: What) -> dict:
+        limit.check("try", u[0], 30, 3600)
+        return {"said": svc.try_out(u[0], b.what)}
+
+    @app.post("/api/business/summary-key")
+    def summary_key(u: OursChange, b: On) -> dict:
+        return {"key": svc.summary_key(u[0], b.on)}
+
+    @app.get("/api/business/report")
+    def business_report(u: Ours, days: Annotated[int, Query(ge=7, le=365)] = 30) -> dict:
+        return svc.report_view(days)
+
+    @app.get("/api/business/logs")
+    def business_logs(u: Ours) -> dict:
+        return svc.log_view(7)
+
+    @app.get("/api/business/customers")
+    def customers(u: Ours) -> dict:
+        return {"customers": svc.customers()}
+
+    @app.get("/api/business/customers/{customer}")
+    def customer(u: Ours, customer: str) -> dict:
+        return svc.customer(customer)
+
+    @app.post("/api/business/customers/{customer}")
+    def customer_do(u: OursChange, customer: str, b: Do) -> dict:
+        svc.customer_do(u[0], customer, b.what, b.value)
+        return {"ok": True}
+
+    @app.get("/v1/summary")
+    def summary(request: Request, authorization: Annotated[str, Header()] = "") -> dict:
+        """Read only, without names: what Claude looks through for suggestions."""
+        limit.check("summary", who(request), 20, 3600)
+        return svc.summary(authorization.removeprefix("Bearer ").strip())
+
+    @app.post("/api/log")
+    def trouble(u: User, b: Trouble) -> dict:
+        """An error in the web app. Only from people who are signed in, and only a few."""
+        limit.check("log", u[0], 20, 3600)
+        svc.note("web app", "error", b.text, __version__, u[0])
         return {"ok": True}
 
     @app.post("/api/sites")
@@ -643,6 +741,16 @@ def create_app(cfg: Settings | None = None, service: Service | None = None, work
     @app.delete("/api/sites/{site}/contacts/{contact}")
     def remove_contact(u: User, site: str, contact: str) -> dict:
         svc.remove_contact(u[0], site, contact)
+        return {"ok": True}
+
+    @app.post("/api/sites/{site}/contacts/{contact}/telegram")
+    def telegram_link(u: User, site: str, contact: str) -> dict:
+        url = svc.telegram_link(u[0], site, contact)
+        return {"url": url, "qr": segno.make(url, error="m").svg_data_uri(scale=6, border=2, dark="#10231c", light="#fff")}
+
+    @app.delete("/api/sites/{site}/contacts/{contact}/telegram")
+    def telegram_undo(u: User, site: str, contact: str) -> dict:
+        svc.telegram_undo(u[0], site, contact)
         return {"ok": True}
 
     @app.get("/api/alerts")
@@ -775,6 +883,49 @@ def create_app(cfg: Settings | None = None, service: Service | None = None, work
     def link_photo(token: str) -> Response:
         found = svc.open_link(token)
         return jpeg(svc.alert_photo(found["account"], found["alert"]["id"], 0) if found else None)
+
+    # ---------------------------------------------------------------- what providers send us
+    @app.post("/hooks/telegram")
+    def telegram_hook(update: dict, secret: Annotated[str, Header(alias="X-Telegram-Bot-Api-Secret-Token")] = "") -> dict:
+        if not cfg.telegram_token or not hmac.compare_digest(secret.encode(), svc.hook_secret().encode()):
+            raise NotFound
+        try:
+            svc.telegram_update(update)
+        except Exception as exc:  # an error answer would make Telegram send the same thing again and again
+            log.warning("Telegram update not handled: %s", exc)
+        return {"ok": True}
+
+    @app.post("/hooks/razorpay")
+    async def razorpay_hook(request: Request, signature: Annotated[str, Header(alias="X-Razorpay-Signature")] = "") -> dict:
+        from starlette.concurrency import run_in_threadpool
+
+        body = await request.body()
+        if not svc.razorpay_hook(body, signature):
+            raise NotFound
+        try:
+            ref = json.loads(body)["payload"]["payment_link"]["entity"]["reference_id"]
+        except (ValueError, KeyError, TypeError):
+            return {"ok": True}  # another kind of event
+        await run_in_threadpool(svc.settle, str(ref))  # a failure here answers 500, and Razorpay tries again
+        return {"ok": True}
+
+    @app.get("/paid")
+    def paid(request: Request, razorpay_payment_link_reference_id: str = "") -> RedirectResponse:
+        """Where the payment page sends the owner back to. What it claims is not believed: settle() asks Razorpay."""
+        limit.check("paid", who(request), 30, 600)
+        try:
+            svc.settle(razorpay_payment_link_reference_id)
+        except RuntimeError as exc:
+            log.warning("Payment not checked yet: %s", exc)
+        return RedirectResponse("/#plan", 303)
+
+    @app.get("/hooks/exotel")
+    def exotel_says(CustomField: str = "") -> Response:
+        """The words of a call, for the Greeting in the Exotel flow."""
+        text = svc.speech(CustomField)
+        if not text:
+            raise NotFound
+        return Response(text, media_type="text/plain")
 
     # ---------------------------------------------------------------- the app itself
     files = {p.name: p for p in WEB.iterdir() if p.is_file()}

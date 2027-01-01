@@ -17,6 +17,7 @@ const ICONS = {
   plan: '<rect x="3" y="6" width="18" height="13" rx="2"/><path d="M3 10.500h18M7 15h4"/>',
   gear: '<path d="M4 7h9M17 7h3M4 17h3M11 17h9"/><circle cx="15" cy="7" r="2"/><circle cx="9" cy="17" r="2"/>',
   check: '<path d="m5 12.500 4.500 4.500L19 7.500"/>', x: '<path d="M6 6l12 12M18 6 6 18"/>',
+  biz: '<path d="M4 20V10M10 20V4M16 20v-8M21 20H3"/>',
   phone: '<rect x="7" y="3" width="10" height="18" rx="2.500"/><path d="M11 18h2"/>', msg: '<path d="M4 5h16v11H10l-5 4v-4H4z"/>',
 }
 const icon = n => raw(`<svg class="i" viewBox="0 0 24 24" aria-hidden="true">${ICONS[n]}</svg>`)
@@ -70,9 +71,9 @@ const get = p => api.call('GET', p), post = (p, b) => api.call('POST', p, b)
 let phoneId = '', nearAt = 0
 let made, C, S, siteId = store.get('site'), filter = 'all', older = [], noMore = false, seenAlarms = new Set(), installer = null, pushOn = false
 const site = () => S.sites.find(s => s.id === siteId) || S.sites[0]
-const plan = () => C.plans.find(p => p.id === S.account.plan) || C.plans[0]
+const plan = () => S.plan
 const route = () => location.hash.slice(1) || 'home'
-const NAMES = { call: 'Phone call', whatsapp: 'WhatsApp', sms: 'SMS', email: 'Email' }
+const NAMES = { telegram: 'Telegram', call: 'Phone call', whatsapp: 'WhatsApp', sms: 'SMS', email: 'Email' }
 const allAlerts = () => { const have = new Set(S.alerts.map(a => a.id)); return [...S.alerts, ...older.filter(a => !have.has(a.id))] }
 
 async function refresh() {
@@ -84,19 +85,27 @@ async function refresh() {
 }
 
 // ------------------------------------------------------------ pages
-const NAV = [['home', 'Home', 'home'], ['alerts', 'Alerts', 'bell'], ['cameras', 'Cameras', 'cam'], ['people', 'People', 'people'], ['plan', 'Plan', 'plan', 1], ['settings', 'Settings', 'gear']]
+const NAV0 = [['home', 'Home', 'home'], ['alerts', 'Alerts', 'bell'], ['cameras', 'Cameras', 'cam'], ['people', 'People', 'people'], ['plan', 'Plan', 'plan', 1], ['settings', 'Settings', 'gear']]
+const nav = () => S.account.staff ? [...NAV0, ['business', 'Business', 'biz']] : NAV0
+let business = null
+/** The operator's page is a file of its own, so that customers never load it. */
+async function loadBusiness() {
+  if (!window.Business) await new Promise((ok, no) => { const s = document.createElement('script'); s.src = '/business.js'; s.onload = ok; s.onerror = () => no(new Error('This page could not be loaded. Try again.')); document.head.append(s) })
+  business ||= window.Business({ h, raw, $, get, post, call: (...a) => api.call(...a), ask, sheet, closeSheet, field, val, toast, n1, rupees, ago, clock, dayOf, ACTIONS, draw: () => S && route() === 'business' && draw(), plans: () => C.plans, config: async () => { C = await get('/config') } })
+  if (S && route() === 'business') draw()
+}
 
 function draw() {
-  const page = route() === 'phone' && site()?.devices.length ? 'phone' : route().startsWith('alert-') ? 'alerts' : NAV.some(n => n[0] === route()) ? route() : 'home'
+  const page = route() === 'phone' && site()?.devices.length ? 'phone' : route().startsWith('alert-') ? 'alerts' : nav().some(n => n[0] === route()) ? route() : 'home'
   const waiting = S.alerts.filter(a => a.status === 'open' && a.type === 'detection').length
-  document.title = `${waiting ? `(${waiting}) ` : ''}${NAV.find(n => n[0] === page)?.[1] || 'Site phone'} · ${C.product}`
+  document.title = `${waiting ? `(${waiting}) ` : ''}${nav().find(n => n[0] === page)?.[1] || 'Site phone'} · ${C.product}`
   const focus = document.activeElement?.dataset?.key, scroll = $('.wide-scroll')?.scrollLeft
   $('#app').innerHTML = h`<div class="shell"><main id="main">${PAGES[page]()}</main>
-    <nav aria-label="Main"><div class="brand logo"><img src="${api.icon || '/icon.svg'}" alt="">${C.product}</div>
-    ${NAV.map(([id, name, ic, wide]) => h`<a href="#${id}" class="${wide ? 'wideonly' : id === 'settings' && (page === 'plan' || page === 'phone') ? 'near' : ''}" ${id === page ? raw('aria-current="page"') : ''}>${icon(ic)}${name}${id === 'alerts' && waiting ? h`<span class="count" aria-label="${waiting} waiting">${waiting}</span>` : ''}</a>`)}
+    <nav aria-label="Main" class="${S.account.staff ? 'six' : ''}"><div class="brand logo"><img src="${api.icon || '/icon.svg'}" alt="">${C.product}</div>
+    ${nav().map(([id, name, ic, wide]) => h`<a href="#${id}" class="${wide ? 'wideonly' : id === 'settings' && (page === 'plan' || page === 'phone') ? 'near' : ''}" ${id === page ? raw('aria-current="page"') : ''}>${icon(ic)}${name}${id === 'alerts' && waiting ? h`<span class="count" aria-label="${waiting} waiting">${waiting}</span>` : ''}</a>`)}
     </nav></div>`
   if (focus) $(`[data-key="${CSS.escape(focus)}"]`)?.focus({ preventScroll: true })
-  if (scroll) $('.wide-scroll').scrollLeft = scroll
+  if (scroll && $('.wide-scroll')) $('.wide-scroll').scrollLeft = scroll
 }
 
 const siteChips = () => S.sites.length > 1 && h`<div class="sites wide-scroll" role="group" aria-label="Site">${S.sites.map(s => h`<button class="chip" data-do="site" data-id="${s.id}" data-key="site-${s.id}" aria-pressed="${s.id === site().id}">${s.name}</button>`)}</div>`
@@ -107,6 +116,7 @@ function camState(c) {
   if (c.lost) return ['bad', 'No phone watches it']
   const d = S.sites.flatMap(s => s.devices).find(d => c.id.startsWith(d.id + '-'))
   if (d?.api === 2 && !d.watching) return ['idle', 'The watch is stopped']
+  if (d?.load_test) return ['idle', 'Camera test is running']
   if (!c.active) return ['idle', c.over_plan ? 'Off, over your plan' : 'Off']
   if (!c.on) return ['idle', 'Off on the site phone']
   if (!c.phone_online) return ['bad', 'Site phone is silent']
@@ -135,6 +145,7 @@ function setup(s) {
 }
 
 const PAGES = {
+  business() { if (business) return business(); loadBusiness().catch(fail); return h`<div class="band"><h1>Your business</h1></div>` },
   home() {
     const s = site()
     if (!s) return h`<div class="band dark" style="min-height:100%"><h1>Welcome, ${S.account.name.split(' ')[0]}</h1><p class="soft" style="margin-top:10px">Five steps, about ten minutes. You can stop and carry on later.</p>${setup()}</div>`
@@ -190,12 +201,12 @@ const PAGES = {
   people() {
     const s = site()
     if (!s) return needSite('People')
-    const steps = [...new Set(s.contacts.map(c => c.step))], test = Object.entries(C.live).filter(([, on]) => !on).map(([k]) => NAMES[k])
+    const steps = [...new Set(s.contacts.map(c => c.step))], test = Object.entries(C.live).filter(([k, on]) => !on && s.contacts.some(c => c.channels.includes(k))).map(([k]) => NAMES[k])
     return h`<div class="band">${siteChips()}<div class="title"><div><h1>Who is alerted</h1><p class="soft" style="margin-top:6px">For ${s.name}. The first person to answer stops all further calls.</p></div><button class="btn" data-do="person" data-key="addperson">Add a person</button></div>
       ${test.length ? h`<p class="note fire" style="margin-bottom:26px"><b>Test mode:</b> ${test.join(', ')} ${test.length === 1 ? 'is' : 'are'} not connected to a provider yet. The app shows what would be sent, but it does not reach anybody. App alarms on this phone do work.</p>` : ''}
       <ol class="chain"><li><h3>App alarm</h3><p class="small soft">Free. Rings every phone where you switched it on, at once.</p><div class="person"><div>${S.push_devices ? `On for ${n1(S.push_devices, 'phone')}` : 'Not switched on yet'}</div><button class="btn small quiet" data-do="${pushOn ? 'push-off' : 'push-on'}" data-key="push">${pushOn ? 'Switch off here' : 'Switch on here'}</button></div></li>
       ${steps.map((n, i) => h`<li><h3>${i ? `If nobody answers in ${C.confirm} seconds` : 'First calls and messages'}</h3>${i ? '' : h`<p class="small soft">For a tiger, leopard, bear or elephant at once. For anything else ${C.app_first} seconds after the app alarm.</p>`}
-        ${s.contacts.filter(c => c.step === n).map(c => h`<div class="person"><div><b>${c.name}</b><br><span class="small soft">${[c.phone, c.email].filter(Boolean).join(', ')}</span></div><span class="small">${c.channels.map(x => NAMES[x]).join(', ')}</span><button class="btn small quiet" data-do="person" data-id="${c.id}" data-key="p-${c.id}" aria-label="Edit ${c.name}">Edit</button></div>`)}</li>`)}
+        ${s.contacts.filter(c => c.step === n).map(c => h`<div class="person"><div><b>${c.name}</b><br><span class="small soft">${[c.phone, c.email, c.telegram && `Telegram: ${c.telegram_name}`].filter(Boolean).join(', ')}</span></div><span class="small">${c.channels.map(x => NAMES[x]).join(', ')}</span>${C.telegram && !c.telegram && c.channels.includes('telegram') ? h`<button class="btn small" data-do="telegram" data-id="${c.id}" data-key="t-${c.id}">Connect Telegram</button>` : ''}<button class="btn small quiet" data-do="person" data-id="${c.id}" data-key="p-${c.id}" aria-label="Edit ${c.name}">Edit</button></div>`)}</li>`)}
       ${steps.length ? h`<li><h3>Then once more from the top</h3><p class="small soft">After two rounds the alert is marked as not answered.</p></li>` : h`<li><h3>Nobody else yet</h3><p class="small soft">Add yourself first, then a guard or a manager.</p></li>`}</ol></div>`
   },
 
@@ -203,10 +214,11 @@ const PAGES = {
     const p = plan(), bar = (n, max) => h`<div class="bar"><i class="${n >= max ? 'full' : ''}" style="width:${Math.min(100, n / max * 100)}%"></i></div>`
     return h`<div class="band"><div class="title"><div><h1>${S.account.trial ? `You are trying ${p.name}` : `You are on ${p.name}`}</h1><p class="soft" style="margin-top:6px">Every plan has the free app alarm, camera switches and a warning when the site phone goes silent.</p></div></div>
       <div class="use"><div><b>${S.usage.cameras} of ${p.cameras}</b> active cameras${bar(S.usage.cameras, p.cameras)}</div><div><b>${S.usage.alerts} of ${p.alerts}</b> full alerts this month${bar(S.usage.alerts, p.alerts)}</div></div>
-      <p class="note fire" style="margin-bottom:22px"><b>Test mode:</b> payment is not connected yet. You can change plans freely and nothing is charged. Prices are proposals, before GST.</p>
-      <div class="plans">${C.plans.map(x => { const mine = x.id === S.account.plan && !S.account.trial; return h`<section class="plan ${mine ? 'mine' : ''}" style="margin:0"><h2>${x.name}</h2><p class="price">${rupees(x.price)}<small> a month</small></p>
-        <ul><li>${n1(x.cameras, 'active camera')}</li><li>${n1(x.alerts, 'full alert')} a month</li><li class="soft">${x.for}</li></ul>${mine ? h`<p><b>Your plan</b></p>` : h`<button class="btn wide" data-do="plan-sheet" data-id="${x.id}" data-key="plan-${x.id}">Choose ${x.name}</button>`}</section>` })}</div>
-      <p class="small soft" style="margin-top:18px;max-width:64ch">A full alert is one call, one WhatsApp and one SMS to one person. We never hold back an alert because the month's number is used up.</p></div>`
+      ${C.payments === 'test' ? h`<p class="note fire" style="margin-bottom:22px"><b>Test mode:</b> payment is not connected yet. You can change plans freely and nothing is charged. Prices are proposals, before GST.</p>` : h`<p class="note ${['due', 'over'].includes(S.billing.state) ? 'fire' : ''}" style="margin-bottom:22px">${bill()}</p>`}
+      <div class="plans">${C.plans.map(x => { const mine = x.id === S.account.plan && !S.account.trial; return h`<section class="plan ${mine ? 'mine' : ''}" style="margin:0"><h2>${x.name}</h2><p class="price">${rupees(x.price)}<small> a month${x.gst ? `, ${rupees(x.total)} with GST` : ''}</small></p>
+        <ul><li>${n1(x.cameras, 'active camera')}</li><li>${n1(x.alerts, 'full alert')} a month</li><li class="soft">${x.for}</li></ul>${mine ? h`<p><b>Your plan</b></p>${C.payments === 'test' ? '' : h`<button class="btn wide quiet" data-do="plan-sheet" data-id="${x.id}" data-key="plan-${x.id}">Pay the next month</button>`}` : h`<button class="btn wide" data-do="plan-sheet" data-id="${x.id}" data-key="plan-${x.id}">Choose ${x.name}</button>`}</section>` })}</div>
+      <p class="small soft" style="margin-top:18px;max-width:64ch">A full alert is one call, one WhatsApp and one SMS to one person. We never hold back an alert because the month's number is used up.${C.business?.gstin ? ` ${C.business.name}, GST ${C.business.gstin}.` : ''}</p>
+      ${S.payments?.length ? h`<section><h2>Payments</h2><ul class="told" style="margin-top:10px">${S.payments.map(p => h`<li><span>${p.plan}</span><span class="small soft">${rupees(p.total)}, ${dayOf(p.ts)}</span></li>`)}</ul></section>` : ''}</div>`
   },
 
   phone() {
@@ -239,7 +251,8 @@ const PAGES = {
         ${last.filter(c => c.status !== 'waiting').slice(0, 3).map(c => h`<p class="small ${c.status === 'failed' ? 'err' : 'soft'}">${JOB[c.type] || c.type}, ${ago(c.at)}: ${c.text || (c.status === 'done' ? 'Done.' : 'Did not work.')}</p>`)}</section>
       <section class="set"><h2>Watching</h2>
         ${line(d.watching ? 'The watch is on' : 'The watch is stopped', d.watching ? 'For a short break, rather pause the alerts on Home.' : 'No camera is checked.', b(d.watching ? 'watch-stop' : 'watch-start', d.watching ? 'Stop the watch' : 'Start the watch', d.id))}
-        ${line('Alarm at the site', d.alarm_here ? 'The site phone also rings loudly.' : 'The site phone stays quiet. Only you and your people are told.', b('alarm-here', d.alarm_here ? 'Switch off' : 'Switch on', d.id))}</section>${manage}</div>`
+        ${line('Alarm at the site', d.alarm_here ? 'The site phone also rings loudly.' : 'The site phone stays quiet. Only you and your people are told.', b('alarm-here', d.alarm_here ? 'Switch off' : 'Switch on', d.id))}
+        ${d.locked || d.lock === false ? line('Lock for the watchman', d.lock === false ? 'Open, for repairs or before you sell the phone.' : 'On. The phone shows only this app.', b('lock', d.lock === false ? 'Lock it' : 'Open it', d.id)) : ''}</section>${manage}</div>`
   },
 
   settings() {
@@ -266,9 +279,11 @@ const PAGES = {
         ${line('Second sign-in step', S.account.two_step ? 'On. Signing in and security steps also need a code from your free authenticator app.' : 'Off. Switch it on, so that a stolen password is not enough. It is free and sends no messages.', b(S.account.two_step ? 'two-off' : 'two-on', S.account.two_step ? 'Switch off' : 'Switch on'))}
         ${line('Signed-in devices', 'New laptop or mobile? Sign in there, and sign out the old one here.', b('devices', 'See devices'))}
         ${line('Sign out', 'This phone stops ringing until you sign in again.', b('logout', 'Sign out'))}
+        ${line('Error reports', 'When something fails in this app or on the site phone, we get a short report, to make it better. Without photos, names, passwords or numbers. Deleted after 30 days.')}
         ${line('Delete account', 'Removes everything we store about you, at once.', b('delete-me', 'Delete'))}</section></div>`
   },
 }
+const bill = () => { const b = S.billing, d = new Date(b.until * 1000).toLocaleDateString('en-IN', { day: 'numeric', month: 'long' }); return { paid: b.trial ? `Your free trial runs until ${d}.` : b.until ? `Paid until ${d}. Choose a plan any time to add a month.` : 'Nothing to pay.', soon: `${b.trial ? 'Your free trial' : 'Your paid month'} ends on ${d}. Choose a plan to go on.`, due: `Please pay: ${b.trial ? 'the trial' : 'your month'} ended on ${d}. Everything still works for a few days.`, over: `Not paid since ${d}. Calls, SMS and WhatsApp have stopped. App alarms, Telegram and email still work.` }[b.state] || '' }
 const proof = k => S.account[k + '_ok'] ? C.codes[k] ? 'Confirmed. It gets a code for every security step.' : 'Confirmed.' : !C.codes[k] ? `Test mode: codes by ${KIND[k]} are not connected yet, so none are asked.` : 'Not confirmed yet.'
 const needSite = title => h`<div class="band"><h1>${title}</h1><div class="empty" style="margin-top:22px"><h3>Name your site first</h3><p class="soft">Your resort, house or truck yard.</p><button class="btn" data-do="add-site">Name it</button></div></div>`
 
@@ -304,11 +319,12 @@ const KIND = { email: 'email', phone: 'mobile', app: 'authenticator app' }
 function prove(e) {
   return new Promise((resolve, reject) => {
     const d = $('#verify'), kinds = Object.keys(e.to), both = kinds.length > 1, sent = kinds.filter(k => k !== 'app')
-    let passed = false, wait = 60, timer
+    let passed = false, wait = e.failed.phone && C.codes_by === 'telegram' ? 0 : 60, timer
     const where = k => e.to[k] ? `${KIND[k]} ${e.to[k]}` : KIND[k]
     const problem = failed => kinds.map(k => failed[k] && h`<p class="note fire small" data-failed="${k}"><b>Code to your ${KIND[k]}:</b> ${failed[k]}</p>`)
     d.innerHTML = h`<div class="sheet"><header><h2 id="verify-title">${e.two_of ? 'Type two codes' : both ? 'Type both codes' : 'Type the code'}</h2><button class="x" data-do="verify-close" aria-label="Close">${icon('x')}</button></header>
       <p>${e.two_of ? 'If this account exists, we have sent a code to its ' + kinds.map(k => KIND[k]).join(' and its ') + '. Fill in any two of these.' : sent.length ? `We sent a code to your ${sent.map(where).join(' and your ')}.${e.to.app != null ? ' Your authenticator app shows the other.' : ''}` : 'Your authenticator app shows it.'} This keeps your account yours.</p>
+      ${e.to.phone && C.codes_by === 'telegram' ? h`<p class="note small">The mobile code comes in <b>Telegram</b>. First time? <a href="https://t.me/${C.telegram}" target="_blank" rel="noopener">Open our bot</a>, press Start, share your number, then tap Send again here.</p>` : ''}
       ${e.sample ? h`<p class="note small">${e.sample}</p>` : ''}<div id="v-failed">${problem(e.failed)}</div>
       <form data-form="verify">${kinds.map(k => h`<label class="f" for="v-${k}">Code from your ${KIND[k]}<input class="digits" id="v-${k}" name="${k}" inputmode="numeric" autocomplete="${k === 'phone' ? 'one-time-code' : 'off'}" maxlength="8" placeholder="000000"></label>`)}
       ${e.recovery ? h`<label class="f" for="v-recovery" id="v-rescue" ${e.two_of ? '' : raw('hidden')}>Recovery code<small>You saved it when you opened the account.${e.two_of ? '' : ' Leave the code you can’t get empty.'}</small><input id="v-recovery" name="recovery" maxlength="30" autocomplete="off" autocapitalize="characters" placeholder="ABCD-EFGH-JKLM-NPQR"></label>` : ''}
@@ -372,14 +388,15 @@ async function seal(key, what) {
   return btoa(String.fromCharCode(...new Uint8Array(await crypto.subtle.encrypt({ name: 'RSA-OAEP' }, pub, text))))
 }
 function recorderSheet(id, host = '') {
-  const d = dev(), r = d.recorders.find(r => r.id === id), f = d.found.find(f => f.host === host), brand = r?.brand ?? f?.brand ?? 'CP_PLUS'
+  const d = dev(), r = d.recorders.find(r => r.id === id), f = d.found.find(f => f.host === host), brand = r?.brand ?? f?.brand ?? 'CP_PLUS', keep = r && r.state === 'ok' && !r.needs_login
   if (!d.public_key) throw new Error('The phone has not reported yet. Try again in a moment.')
   ask(r ? 'Login of the recorder' : 'Add a recorder or camera', h`${field('host', 'Address', `required maxlength="80" autocomplete="off" autocapitalize="none" inputmode="url" placeholder="192.168.0.11" value="${val(r?.host || host)}"`, 'Its number on the site’s Wi-Fi.')}
     <label class="f" for="f-brand">Brand<select id="f-brand" name="brand">${Object.entries({ CP_PLUS: 'CP PLUS or Dahua', HIKVISION: 'Hikvision', OTHER: 'Other' }).map(([k, n]) => h`<option value="${k}" ${k === brand ? raw('selected') : ''}>${n}</option>`)}</select></label>
     <div id="f-other" ${brand === 'OTHER' ? '' : raw('hidden')}>${field('path', 'Video path', 'maxlength="80" autocomplete="off" autocapitalize="none" placeholder="/stream1"', 'From the camera’s manual, the part after the address.')}</div>
-    ${field('user', 'User name', 'required maxlength="60" autocomplete="off" autocapitalize="none" value="admin"')}${field('password', 'Password', 'type="password" required maxlength="100" autocomplete="off"', 'Of the recorder, not of this app.')}
+    ${field('user', 'User name', 'required maxlength="60" autocomplete="off" autocapitalize="none" value="admin"')}${field('password', 'Password', `type="password" ${keep ? '' : 'required'} maxlength="100" autocomplete="off"`, keep ? 'Of the recorder. Leave it empty to keep the saved one.' : 'Of the recorder, not of this app.')}
     <p class="small soft">The password is locked in this browser so that only your site phone can open it. We can’t read it. The phone tries it once, because recorders lock after wrong tries.</p>`, 'Save', async v => {
     const addr = v.host.trim().replace(/^\w+:\/\//, '').replace(/\/.*$/, '')
+    if (!v.password && addr !== r?.host) throw new Error('For a new address, type the password too.')
     await post(`${at()}/recorders`, { id: r?.id || '', host: addr, brand: v.brand, login: await (api.seal || seal)(d.public_key, { host: addr, user: v.user, password: v.password, path: v.brand === 'OTHER' ? v.path || '' : '' }) })
   })
 }
@@ -423,6 +440,7 @@ const ACTIONS = {
   'watch-stop': () => ask('Stop the watch?', h`<p>The phone stops looking at all cameras until you start it again. Nobody is told about anything.</p>`, 'Stop the watch', () => api.call('PATCH', at(), { watching: false }), { fire: 1 }),
   'watch-start': async () => { await api.call('PATCH', at(), { watching: true }); await refresh(); toast('The watch starts again.') },
   'alarm-here': async () => { await api.call('PATCH', at(), { alarm_here: !dev().alarm_here }); await refresh(); toast('Saved.') },
+  lock: async () => { await api.call('PATCH', at(), { lock: dev().lock === false }); await refresh(); toast('Saved.') },
   unlink: d => ask('Unlink this phone?', h`<p>It stops reporting at once, and nobody watches its cameras until you link a phone again. Their settings are kept. Use this when the phone is lost or stolen. For a planned change, choose Replace.</p>`, 'Unlink', () => api.call('DELETE', `/sites/${site().id}/devices/${d.id}`), { fire: 1 }),
   'two-on': async () => {
     const r = await post('/two-step/start')
@@ -463,19 +481,26 @@ const ACTIONS = {
   },
   person(d) {
     const s = site(), c = s.contacts.find(x => x.id === d.id), last = Math.max(0, ...s.contacts.map(x => x.step))
-    const v = c || { name: s.contacts.length ? '' : S.account.name, phone: '', email: '', step: Math.min(5, last + 1), channels: ['call', 'whatsapp', 'sms'] }
+    const v = c || { name: s.contacts.length ? '' : S.account.name, phone: '', email: '', step: Math.min(5, last + 1), channels: Object.keys(NAMES).filter(k => k !== 'email' && C.live[k]).length ? Object.keys(NAMES).filter(k => k !== 'email' && C.live[k]) : ['call', 'whatsapp', 'sms'] }
     const order = ['First', 'Second', 'Third', 'Fourth', 'Fifth']
     ask(c ? c.name : 'Add a person', h`${field('name', 'Name', `required maxlength="100" autocomplete="name" value="${val(v.name)}"`)}${field('phone', 'Mobile number', `type="tel" inputmode="tel" autocomplete="tel" placeholder="98765 43210" value="${val(v.phone)}"`)}
-      <fieldset><legend>Reach them by</legend><div class="picks">${Object.entries(NAMES).map(([k, name]) => h`<label><input type="checkbox" name="channels" value="${k}" ${v.channels.includes(k) ? raw('checked') : ''}>${name}</label>`)}</div></fieldset>
+      <fieldset><legend>Reach them by</legend><div class="picks">${Object.entries(NAMES).map(([k, name]) => h`<label><input type="checkbox" name="channels" value="${k}" ${v.channels.includes(k) ? raw('checked') : ''}><span>${name}${C.live[k] ? '' : h`<br><small>test mode</small>`}</span></label>`)}</div></fieldset>
       ${field('email', 'Email', `type="email" autocomplete="email" value="${val(v.email)}"`, 'Only needed for email alerts.')}
       <label class="f" for="f-step">When<select id="f-step" name="step">${order.slice(0, Math.min(5, Math.max(last + 1, v.step))).map((o, i) => h`<option value="${i + 1}" ${v.step === i + 1 ? raw('selected') : ''}>${o}${s.contacts.some(x => x.step === i + 1 && x !== c) ? `, together with ${s.contacts.filter(x => x.step === i + 1 && x !== c).map(x => x.name).join(', ')}` : ''}</option>`)}</select></label>`,
     'Save', x => api.call(c ? 'PUT' : 'POST', `/sites/${s.id}/contacts${c ? '/' + c.id : ''}`, { name: x.name, phone: x.phone, email: x.email, step: +x.step, channels: x.all('channels') }),
-    { after: c && h`<button class="link" data-do="remove-person" data-id="${c.id}">Remove ${c.name}</button>` })
+    { after: c && h`${c.telegram ? h`<button class="link" data-do="telegram-off" data-id="${c.id}">Disconnect Telegram (${c.telegram_name})</button>` : ''}<button class="link" data-do="remove-person" data-id="${c.id}">Remove ${c.name}</button>` })
   },
+  async telegram(d) {
+    const s = site(), c = s.contacts.find(x => x.id === d.id), r = await post(`/sites/${s.id}/contacts/${c.id}/telegram`)
+    const timer = setInterval(async () => { try { await refresh() } catch { return } const now = S.sites.find(x => x.id === s.id)?.contacts.find(x => x.id === c.id); if (now?.telegram) { clearInterval(timer); closeSheet(); toast(`${now.telegram_name} is connected on Telegram.`) } }, 4000)
+    sheet(`Connect ${c.name} on Telegram`, h`<ol class="how"><li>${c.name} opens this link on their own phone. The free Telegram app must be on it.</li><li>They press Start. That is all.</li></ol><div class="row" style="gap:20px"><img class="qr" src="${r.qr}" alt="QR code with the Telegram link"><div class="row" style="flex:1 1 180px"><a class="btn" href="${r.url}" target="_blank" rel="noopener">Open on this phone</a><button class="btn quiet" data-do="copy" data-text="${r.url}">Copy link</button><a class="btn quiet" href="https://wa.me/?text=${encodeURIComponent(`Press this link and then Start, to get alerts from ${s.name} on Telegram: ${r.url}`)}" target="_blank" rel="noopener">Send by WhatsApp</a></div></div><p class="small soft">The link is only for ${c.name} and works for one person.</p>`, () => clearInterval(timer))
+  },
+  'telegram-off': async d => { await api.call('DELETE', `/sites/${site().id}/contacts/${d.id}/telegram`); closeSheet(); await refresh(); toast('Disconnected.') },
   async 'remove-person'(d) { await api.call('DELETE', `/sites/${site().id}/contacts/${d.id}`); closeSheet(); await refresh(); toast('Removed.') },
   'remove-camera': async d => { await api.call('DELETE', `/sites/${site().id}/cameras/${d.id}`); closeSheet(); await refresh(); toast('Removed.') },
   'plan-sheet'(d) {
     const p = C.plans.find(x => x.id === d.id)
+    if (C.payments !== 'test' && p.total > 0) return ask(p.name, h`<p class="price">${rupees(p.total)}<small> for one month${p.gst ? `, with ${rupees(p.gst)} GST` : ''}</small></p><p>${n1(p.cameras, 'active camera')} and ${n1(p.alerts, 'full alert')} a month. It starts when the payment is done. What is left of your present month counts.</p><p class="small soft">You pay on Razorpay’s page by UPI or card. We never see your card. Nothing is taken by itself next month.</p>`, 'Go to payment', async () => { const r = await post('/plan', { plan: p.id }); if (r.pay) location.href = r.pay })
     ask(`Choose ${p.name}`, h`<p class="price">${rupees(p.price)}<small> a month, before GST</small></p><p>${n1(p.cameras, 'active camera')} and ${n1(p.alerts, 'full alert')} a month. It starts at once.</p><p class="note fire"><b>Test mode:</b> no payment is taken. This is where UPI or card payment will be.</p>`, 'Start without payment', () => post('/plan', { plan: p.id }))
   },
   'rename-me': () => ask('Your name', field('name', 'Name', `required maxlength="100" value="${val(S.account.name)}"`, 'Shown when you answer an alert.'), 'Save', v => api.call('PATCH', '/me', { name: v.name })),
@@ -574,7 +599,7 @@ async function door(mode, note = '') {
 }
 
 // ------------------------------------------------------------ events
-const fail = e => { if (e.status === 401 && S) { S = null; stopAlarm(); closeSheet(); door('login', 'Please sign in again.') } else toast(e.message) }
+const fail = e => { if (/^(Type|Reference|Range)Error$/.test(e.name)) trouble(e); if (e.status === 401 && S) { S = null; stopAlarm(); closeSheet(); door('login', 'Please sign in again.') } else toast(e.message) }
 document.addEventListener('click', async e => {
   const b = e.target.closest('[data-do]')
   if (!b) { if (e.target === $('#sheet')) closeSheet(); return }
@@ -608,6 +633,9 @@ addEventListener('hashchange', () => { if (!S) { if (joining()) door(); return }
 addEventListener('beforeinstallprompt', e => { e.preventDefault(); installer = e })
 document.addEventListener('visibilitychange', () => { if (!document.hidden && S) refresh().catch(fail) })
 // Only while someone looks: the free server may sleep the rest of the time.
+let reports = 0
+const trouble = e => { if (!window.DEMO && S && reports++ < 5 && e) plain('POST', '/log', { text: `${e.name}: ${String(e.message).slice(0, 160)}${(/(\w+\.js):(\d+)/.exec(e.stack) || []).slice(1).join(':').replace(/^/, ' at ')}` }).catch(() => {}) }
+addEventListener('error', e => trouble(e.error)); addEventListener('unhandledrejection', e => e.reason instanceof TypeError && trouble(e.reason))
 setInterval(() => { if (!document.hidden && S && route() !== 'phone') refresh().catch(e => e.status && fail(e)) }, 15000)
 // The page of the site phone is live: the phone is asked to answer quickly as long as somebody looks.
 setInterval(async () => {

@@ -25,15 +25,21 @@ FREE="$(az cosmosdb show -n "$COSMOS_ACCOUNT" "${G[@]}" --query enableFreeTier -
 ENDPOINT="$(az cosmosdb show -n "$COSMOS_ACCOUNT" "${G[@]}" --query documentEndpoint -o tsv)"
 KEY="$(az cosmosdb keys list -n "$COSMOS_ACCOUNT" "${G[@]}" --type keys --query primaryMasterKey -o tsv)"
 
-EXISTS=false
+random() { head -c "$1" /dev/urandom | od -An -tx1 | tr -d ' \n'; }
+EXISTS=false CONFIG_KEY=""
 if az containerapp show -n "$APP" "${G[@]}" -o none 2>/dev/null; then
   EXISTS=true
   [ -n "$SIGNUP_CODE" ] || SIGNUP_CODE="$(az containerapp secret show -n "$APP" "${G[@]}" --secret-name signup-code --query value -o tsv)"
+  # Locks the provider keys that are saved in the app. It must stay the same, or they have to be typed again.
+  if [ -n "$(az containerapp secret list -n "$APP" "${G[@]}" --query "[?name=='config-key'].name" -o tsv)" ]; then
+    CONFIG_KEY="$(az containerapp secret show -n "$APP" "${G[@]}" --secret-name config-key --query value -o tsv)"
+  fi
 fi
-[ -n "$SIGNUP_CODE" ] || SIGNUP_CODE="watchdog-$(head -c 9 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+[ -n "$CONFIG_KEY" ] || CONFIG_KEY="$(random 32)"
+[ -n "$SIGNUP_CODE" ] || SIGNUP_CODE="watchdog-$(random 9)"
 
-SECRETS=("cosmos-key=$KEY" "signup-code=$SIGNUP_CODE")
-ENVS=(WATCHDOG_STORE=cosmos "WATCHDOG_COSMOS_ENDPOINT=$ENDPOINT" WATCHDOG_COSMOS_KEY=secretref:cosmos-key WATCHDOG_SIGNUP_CODE=secretref:signup-code)
+SECRETS=("cosmos-key=$KEY" "signup-code=$SIGNUP_CODE" "config-key=$CONFIG_KEY")
+ENVS=(WATCHDOG_STORE=cosmos "WATCHDOG_COSMOS_ENDPOINT=$ENDPOINT" WATCHDOG_COSMOS_KEY=secretref:cosmos-key WATCHDOG_SIGNUP_CODE=secretref:signup-code WATCHDOG_CONFIG_KEY=secretref:config-key)
 ENVS+=(WATCHDOG_REPORT_SECONDS=600)
 [ -z "$SITE_APP_URL" ] || ENVS+=("WATCHDOG_SITE_APP_URL=$SITE_APP_URL")
 
@@ -79,4 +85,5 @@ curl -fsS --retry 12 --retry-delay 5 --retry-all-errors --max-time 60 "$URL/heal
 echo
 echo "Owner app       : $URL"
 echo "Setup code      : $SIGNUP_CODE"
-echo "Open your own account with the setup code first. It works once. Customers get a personal link: Settings, Invite a customer."
+echo "Open your own account with the setup code first. It works once. Customers get a personal link: Business, Customers."
+echo "Email, Telegram, paid providers, plans and prices: open Business, Settings in the app. No command is needed for them."

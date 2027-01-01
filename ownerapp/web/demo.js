@@ -9,12 +9,12 @@ const tz = 'Asia/Kolkata', site = 'demo', plans = [
 const cam = (id, label, more) => ({ id, name: `Camera ${id.split('c')[1]}`, recorder: 'r1', channel: +id.split('c')[1] || 0, state: 'live', label, active: true, over_plan: false, animals: true, people: true, start: 0, end: 0, online: true, on: true, muted: 0, photo_at: T0, since: T0, phone_online: true, ...more })
 const msg = (name, channel, status = 'test', round = 1, step = 1) => ({ name, channel, status, round, step, at: T0, error: '' })
 const alert = (n, ago, more) => ({ id: 'alert-' + String(n).padStart(24, '0'), kind: 'alert', type: 'detection', ts: T0 - ago, received: T0 - ago, site, site_name: 'Teak Grove Resort', timezone: tz, camera: '', species: '', text: '', confidence: .8, photos: 0, repeats: 0, test: false, late: false, status: 'confirmed', messages: [], push: 2, closed_by: 'Asha', closed_at: T0 - ago + 40, ...more })
-const all = (a, b) => ['call', 'whatsapp', 'sms'].flatMap(c => [msg(a, c), ...(b ? [msg(b, c, 'cancelled', 1, 2)] : [])])
+const all = (a, b) => [msg(a, 'telegram', 'sent'), ...['call', 'whatsapp', 'sms'].flatMap(c => [msg(a, c), ...(b ? [msg(b, c, 'cancelled', 1, 2)] : [])])]
 const phone = (id, name, more) => ({ id, name, api: 2, version: '0.3', last_seen: T0 - 40, battery: 96, charging: true, temp_c: 34, online: true, watching: true, sharp: true, alarm_here: false, public_key: 'demo', waiting: false, error: '', problems: [], found: [{ host: '192.168.0.11', brand: 'CP_PLUS', name: '', channels: 4 }], recorders: [], commands: [], free_mb: 5200, wifi_dbm: -74, network: 'wifi', since_start: 260000, phone: { model: 'realme P1 5G' }, locked: true, ...more })
 const S = {
   account: { name: 'Asha Demo', email: 'asha@example.com', plan: 'intermediate', trial: true, two_step: false, staff: false, phone: '+91 55500 10001', phone_ok: true, email_ok: true }, needs_setup: false, usage: { alerts: 12, cameras: 3 }, push_devices: 2,
   sites: [{ id: site, name: 'Teak Grove Resort', timezone: tz, paused_until: 0,
-    contacts: [{ id: 'a', name: 'Asha', phone: '+91 55500 10001', email: '', step: 1, channels: ['call', 'whatsapp', 'sms'] }, { id: 'b', name: 'Night guard', phone: '+91 55500 10002', email: '', step: 1, channels: ['call'] }, { id: 'c', name: 'Manager', phone: '+91 55500 10003', email: '', step: 2, channels: ['call', 'whatsapp'] }],
+    contacts: [{ id: 'a', name: 'Asha', phone: '+91 55500 10001', email: '', step: 1, channels: ['telegram', 'call', 'whatsapp', 'sms'], telegram: 1, telegram_name: 'Asha' }, { id: 'b', name: 'Night guard', phone: '+91 55500 10002', email: '', step: 1, channels: ['call'] }, { id: 'c', name: 'Manager', phone: '+91 55500 10003', email: '', step: 2, channels: ['telegram', 'call'] }],
     devices: [phone('d', 'Reception phone', { battery: 84, charging: false, problems: [{ key: 'power', level: 'bad', since: T0 - 300, text: 'The charger is unplugged or has no power. Battery 84%.' }, { key: 'wifi', level: 'warn', since: T0 - 1900, text: 'The Wi-Fi signal is weak. Move the phone closer to the router.' }], recorders: [{ id: 'r1', host: '192.168.0.11', brand: 'CP_PLUS', needs_login: false, state: 'ok', channels: [1, 2, 3, 4, 5, 6] }], found: [{ host: '192.168.0.11', brand: 'CP_PLUS' }, { host: '192.168.0.40', brand: 'HIKVISION', name: 'Parking', channels: 8 }], commands: [{ id: 'q', type: 'test_detection', recorder: '', ts: T0 - 7200, at: T0 - 7190, status: 'done', text: 'Passed. Tiger found, 91% sure.' }] })],
     cameras: [cam('d-c1', 'Fence line'), cam('d-c2', 'Water hole', { people: false }), cam('d-c3', 'East trail', { start: 1140, end: 360 }), cam('d-c4', 'Kitchen yard', { active: false, photo_at: 0, muted: 9 })] }],
   alerts: [
@@ -42,8 +42,8 @@ const routes = [
   ['POST', /^\/verify\/again$/, () => ({ failed: {} })],
   ['POST', /^\/email$/, b => { S.account.email = b.email }],
   ['POST', /^\/phone$/, b => { S.account.phone = b.phone }],
-  ['GET', /^\/config$/, () => ({ product: 'WatchDog', plans, invite: false, setup: false, pauses: [30, 120, 480], payments: 'test', live: { call: false, whatsapp: false, sms: false, email: false }, push_key: '', app_first: 60, confirm: 90, retention: 30, site_app_url: '', codes: { email: true, phone: true } })],
-  ['GET', /^\/state$/, () => ({ ...S, now: now(), usage: { ...S.usage, cameras: active() } })],
+  ['GET', /^\/config$/, () => ({ product: 'WatchDog', plans, invite: false, setup: false, pauses: [30, 120, 480], payments: 'test', telegram: 'demo_bot', codes_by: '', business: {}, live: { telegram: true, call: false, whatsapp: false, sms: false, email: false }, push_key: '', app_first: 60, confirm: 90, retention: 30, site_app_url: '', codes: { email: true, phone: true } })],
+  ['GET', /^\/state$/, () => ({ ...S, now: now(), plan: limit(), billing: { state: 'test', until: 0 }, payments: [], usage: { ...S.usage, cameras: active() } })],
   ['GET', /^\/alerts\?/, () => ({ alerts: [] })],
   ['GET', /^\/alerts\/(.+)$/, (_, id) => S.alerts.find(a => a.id === id)],
   ['POST', /^\/alerts\/(.+)$/, (b, id) => Object.assign(S.alerts.find(a => a.id === id), { status: b.answer, closed_by: S.account.name, closed_at: now() })],
@@ -66,6 +66,9 @@ const routes = [
   ['POST', /^\/sites\/(\w+)\/contacts$/, (b, s) => person(s, b, 'p' + next++)],
   ['PUT', /^\/sites\/(\w+)\/contacts\/(\w+)$/, (b, s, id) => person(s, b, id)],
   ['DELETE', /^\/sites\/(\w+)\/contacts\/(\w+)$/, (_, s, id) => { s.contacts = s.contacts.filter(c => c.id !== id) }],
+  ['POST', /^\/sites\/(\w+)\/contacts\/(\w+)\/telegram$/, (_, s, id) => { setTimeout(() => Object.assign(s.contacts.find(c => c.id === id), { telegram: 2, telegram_name: 'Manager' }), 5000); return { url: 'https://t.me/', qr: img.icon } }],
+  ['DELETE', /^\/sites\/(\w+)\/contacts\/(\w+)\/telegram$/, (_, s, id) => { Object.assign(s.contacts.find(c => c.id === id), { telegram: '', telegram_name: '' }) }],
+  ...business(),
   ['GET', /^\/sessions$/, () => ({ sessions })],
   ['POST', /^\/sessions\/end-others$/, () => { sessions = sessions.filter(x => x.this) }],
   ['DELETE', /^\/sessions\/(\w+)$/, (_, id) => { sessions = sessions.filter(x => x.id !== id) }],
@@ -74,9 +77,29 @@ const routes = [
   ['POST', /^\/two-step\/off$/, () => { S.account.two_step = false }],
   ['POST', /^\/password$|^\/push/, () => {}],
 ]
+/** Our own area, only in the preview that is made for us: real answers of the server about made-up customers. */
+function business() {
+  const B = window.DEMO_STAFF
+  if (!B) return []
+  S.account.staff = true
+  const one = id => B.customers.find(c => c.id === id), deed = (what, about = '') => Object.values(B.report).forEach(r => r.deeds.unshift({ what, about, by: 'Asha Demo', ts: now() }))
+  return [
+    ['GET', /^\/invites$/, () => ({ invites: [] })],
+    ['GET', /^\/business$/, () => B.settings],
+    ['PUT', /^\/business$/, b => { for (const [k, v] of Object.entries(b.values)) { if (k in B.settings.keys) B.settings.keys[k] = { set: !!v, at: now() }; else B.settings.values[k] = v } B.settings.live.telegram = B.settings.keys.telegram_token.set; deed('settings'); return B.settings }],
+    ['POST', /^\/business\/test$/, () => ({ said: 'Demo: nothing was sent.' })],
+    ['POST', /^\/business\/summary-key$/, b => { B.settings.summary = b.on ? now() : 0; return { key: 'demo-key-that-opens-nothing' } }],
+    ['GET', /^\/business\/report\?days=(\d+)$/, (_, n) => B.report[n]],
+    ['GET', /^\/business\/logs$/, () => B.logs],
+    ['GET', /^\/business\/customers$/, () => ({ customers: B.customers })],
+    ['GET', /^\/business\/customers\/(\w+)$/, (_, id) => ({ ...B.customer[id], plan: one(id).plan, suspended: one(id).suspended ? now() : 0 })],
+    ['POST', /^\/business\/customers\/(\w+)$/, (b, id) => { const c = one(id); if (b.what === 'pause') c.suspended = true; if (b.what === 'resume') c.suspended = false; if (b.what === 'plan') c.plan = b.value; if (b.what === 'delete') { need(b.value === c.email, "Type the customer's email address exactly, to be sure."); B.customers = B.customers.filter(x => x !== c) } deed(b.what, c.email) }],
+  ]
+}
 function person(s, b, id) {
-  need(b.channels.length, 'Choose at least one way to reach them.'); need(!b.channels.some(c => c !== 'email') || b.phone.replace(/\D/g, '').length >= 10, 'Please enter a 10-digit mobile number, or one that starts with + and the country code.')
-  s.contacts = [...s.contacts.filter(c => c.id !== id), { ...b, id }].sort((x, y) => x.step - y.step)
+  need(b.channels.length, 'Choose at least one way to reach them.'); need(!b.channels.some(c => c !== 'email' && c !== 'telegram') || b.phone.replace(/\D/g, '').length >= 10, 'Please enter a 10-digit mobile number, or one that starts with + and the country code.')
+  const old = s.contacts.find(c => c.id === id)
+  s.contacts = [...s.contacts.filter(c => c.id !== id), { ...b, id, telegram: old?.telegram, telegram_name: old?.telegram_name }].sort((x, y) => x.step - y.step)
 }
 window.DEMO = {
   icon: img.icon, seal: async () => 'demo',

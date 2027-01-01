@@ -50,9 +50,54 @@ class Settings:
     twilio_auth_token: str = field(default="", repr=False)
     twilio_from_number: str = ""
     twilio_whatsapp_from: str = ""
-    twilio_channels: str = "call"  # which of call,sms,whatsapp really go out; the rest stay in test mode
+    twilio_wa_alert: str = ""  # approved content templates (HX...), one for each kind of message
+    twilio_wa_message: str = ""
+    twilio_wa_code: str = ""
+    # Which provider each way uses. Empty = test mode.
+    call_provider: str = ""  # twilio, exotel
+    sms_provider: str = ""  # twilio, exotel
+    whatsapp_provider: str = ""  # twilio, meta
+    telegram_token: str = field(default="", repr=False)  # free: calls itself ready once the bot is known
+    exotel_host: str = "api.exotel.com"
+    exotel_sid: str = ""
+    exotel_key: str = field(default="", repr=False)
+    exotel_token: str = field(default="", repr=False)
+    exotel_from_number: str = ""
+    exotel_flow: str = ""
+    exotel_sms_from: str = ""
+    dlt_entity: str = ""
+    dlt_alert: str = ""
+    dlt_message: str = ""
+    dlt_code: str = ""
+    meta_version: str = "v26.0"
+    meta_phone_id: str = ""
+    meta_token: str = field(default="", repr=False)
+    meta_wa_language: str = "en"
+    meta_wa_alert: str = ""
+    meta_wa_message: str = ""
+    meta_wa_code: str = ""
+    # In India an SMS must be word for word the approved template.
+    sms_alert: str = "{product}: {what} at {place}, {time}. See and answer: {link}"
+    sms_message: str = "{product}, {place}: {text}"
+    sms_code: str = "{code} is your {product} code. It ends in 10 minutes. Never give it to anyone."
+    # Payment: test (plans change freely, no money moves) or razorpay
+    payments: str = "test"
+    razorpay_key_id: str = ""
+    razorpay_key_secret: str = field(default="", repr=False)
+    razorpay_webhook_secret: str = field(default="", repr=False)
+    trial_days: int = 30  # counted only once payment is switched on
+    grace_days: int = 7  # after an unpaid month, before calls, SMS and WhatsApp stop; free alerts never stop
+    business_name: str = ""
+    gstin: str = ""
+    gst_percent: int = 0  # added to the plan prices
+    # What one message costs us, in rupees, for the forecast. Empty = not known.
+    cost_call: str = ""
+    cost_sms: str = ""
+    cost_whatsapp: str = ""
+    cost_code: str = ""
+    config_key: str = field(default="", repr=False)  # locks the keys that are saved on the operator page
 
-    # Who sends mobile codes: messagecentral, twilio-verify, or our own text by call, sms or whatsapp. Empty = test mode.
+    # Who sends mobile codes: telegram (free), messagecentral, twilio-verify, or our own text by call, sms or whatsapp. Empty = test mode.
     phone_codes: str = ""
     phone_codes_per_day: int = 200  # for all customers together, so that nobody can run up a bill
     messagecentral_customer: str = ""

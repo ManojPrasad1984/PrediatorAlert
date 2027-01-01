@@ -41,7 +41,7 @@ class SitePhones:
 
     @staticmethod
     def _setup(device: dict) -> dict:
-        return device.setdefault("setup", {"watching": True, "sharp": True, "alarm_here": False, "recorders": []})
+        return device.setdefault("setup", {"watching": True, "sharp": True, "alarm_here": False, "lock": True, "recorders": []})
 
     def _phone_cameras(self, site: dict, device: dict) -> list[dict]:
         """Its own cameras, those of the phone it is to replace, and those left behind by an unlinked phone whose recorder it has."""
@@ -56,7 +56,7 @@ class SitePhones:
         """What the phone should do now. Changes `device` (rev) when that is new; the caller stores it."""
         setup = self._setup(device)
         want = {
-            "watching": setup["watching"], "sharp": setup["sharp"], "alarm_here": setup["alarm_here"],
+            "watching": setup["watching"], "sharp": setup["sharp"], "alarm_here": setup["alarm_here"], "lock": setup.get("lock", True),
             "recorders": [{"id": r["id"], "brand": r["brand"], **({"login": r["login"]} if r.get("login") else {})} for r in setup["recorders"]],
             "cameras": [
                 {"id": c["cid"], "recorder": c["recorder"], "channel": c.get("channel") or 0, "name": c["label"], "on": bool(c["active"]),
@@ -115,7 +115,7 @@ class SitePhones:
                 device["name"] = name.strip()
             if change:
                 _, _ = self._phone(account_id, site_id, device_id)
-                self._setup(device).update({k: bool(v) for k, v in change.items() if k in ("watching", "sharp", "alarm_here")})
+                self._setup(device).update({k: bool(v) for k, v in change.items() if k in ("watching", "sharp", "alarm_here", "lock")})
             self._changed(device)
 
     def save_recorder(self, account_id: str, site_id: str, device_id: str, recorder_id: str, host: str, brand: str, login: str) -> str:
@@ -215,8 +215,13 @@ class SitePhones:
             if not d:
                 raise NotFound
             was_silent, name, first = d["silent"], d["name"], d.get("api", 1) < 2
+            if was_silent:
+                self.count(account_id, now, down=now - d["last_seen"])
+            testing = d["load_test"] = bool(body.get("load_test"))
             d.update({k: body[k] for k in TOLD if body.get(k) is not None})
             d.update(api=2, last_seen=now, silent=False, version=body.get("app_version") or d["version"], applied=body["rev"])
+            if body.get("log"):
+                self.phone_log(d, body["log"], now)
             if first:
                 d["busy_until"] = now + 600
             if "wake" not in d:
@@ -238,7 +243,7 @@ class SitePhones:
             live = any(c.get("state") == "live" or (c.get("state") is None and c.get("online")) for c in cameras)
             if d.get("replaces") and live:
                 self._take_over(account_id, site, d, now)
-            if not d.get("replaces"):
+            if not d.get("replaces") and not testing:  # the camera test makes all cameras look away for a while
                 wanted = {c["cid"]: c for c in self._phone_cameras(site, d)}
                 for c in cameras:
                     cid = c.get("id") or ""
@@ -332,7 +337,7 @@ class SitePhones:
         setup, heard = self._setup(d), {r["id"]: r for r in d.get("recorders") or []}
         want = self.settings(site, dict(d))["rev"]
         return {
-            "api": 2, "watching": setup["watching"], "sharp": setup["sharp"], "alarm_here": setup["alarm_here"], "public_key": d.get("public_key", ""),
+            "api": 2, "watching": setup["watching"], "sharp": setup["sharp"], "alarm_here": setup["alarm_here"], "lock": setup.get("lock", True), "load_test": bool(d.get("load_test")), "public_key": d.get("public_key", ""),
             "waiting": want != d.get("applied"), "problems": d.get("problems", []), "found": d.get("found") or [],
             "recorders": [
                 {k: r.get(k) for k in ("id", "host", "brand", "needs_login")} | {"state": heard.get(r["id"], {}).get("state", ""), "channels": heard.get(r["id"], {}).get("channels") or []}

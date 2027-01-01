@@ -22,6 +22,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
+from ownerapp import totp
 from ownerapp.channels import CHANNELS, Channel, Outgoing, build_channels
 from ownerapp.push import Gone, Pusher, allowed
 from ownerapp.settings import Settings
@@ -31,6 +32,7 @@ log = logging.getLogger(__name__)
 
 SESSION_SECONDS = 60 * 86400
 LINK_SECONDS = 15 * 60
+INVITE_DAYS = 7
 MIN_PASSWORD = 10
 BIG_ANIMALS = {"tiger", "leopard", "sloth_bear", "elephant", "lion"}  # everything goes out at once
 STUCK_SECONDS = 120
@@ -45,9 +47,10 @@ MAX_CAMERAS_PER_SITE = 64
 class Problem(Exception):
     """Something the person can put right. The text is shown to them."""
 
-    def __init__(self, text: str, status: int = 422):
+    def __init__(self, text: str, status: int = 422, **extra: str):
         super().__init__(text)
         self.status = status
+        self.extra = extra  # goes into the answer, for the app to act on
 
 
 class NotFound(Problem):
@@ -110,10 +113,100 @@ class Service:
             self._due[(d["account"], d["id"])] = 0.0
 
     # ---------------------------------------------------------------- accounts
-    def signup(self, email: str, password: str, name: str, code: str = "") -> tuple[str, str]:
-        """Returns (session token, recovery code). The recovery code is shown only now."""
-        if self.cfg.signup_code and not hmac.compare_digest(code.strip().encode(), self.cfg.signup_code.encode()):
-            raise Problem("That invitation code is not right.")
+    def signup(self, email: str, password: str, name: str, code: str = "", invite: str = "", device: str = "") -> tuple[str, str]:
+        """Returns (session token, recovery code). The recovery code is shown only now.
+
+        With a setup code on the server, an account needs either a personal invitation, or the setup
+        code, which works once: for our own first account, the one that invites customers."""
+        if not self.cfg.signup_code:
+            return self._open_account(email, password, name, device, staff=False)
+        with self._locks["invite"]:
+            if invite:
+                found = self._invite(invite)
+                if not found:
+                    raise Problem("This invitation is used, cancelled or too old. Ask us for a new one.", 404)
+                if email.strip().lower() != found["email"]:
+                    raise Problem("This invitation is for another email address.")
+                made = self._open_account(found["email"], password, name, device, staff=False)
+                found.update(status="used", used_at=time.time())
+                self.store.put("invite", found, 90 * 86400)
+                return made
+            self._check_setup(code)
+            made = self._open_account(email, password, name, device, staff=True)
+            return made
+
+    def _check_setup(self, code: str) -> None:
+        if not self.needs_setup() or not hmac.compare_digest(code.strip().encode(), self.cfg.signup_code.encode()):
+            raise Problem("You need a personal invitation to open an account. Ask us for one.")
+
+    def needs_setup(self) -> bool:
+        return bool(self.cfg.signup_code) and not self.store.get("system", "staff")
+
+    def become_staff(self, account_id: str, code: str) -> None:
+        """For an account that is older than invitations."""
+        with self._locks["invite"], self._locks[account_id]:
+            self._check_setup(code)
+            self.store.put(acct(account_id), {**self._account(account_id), "staff": True})
+            self.store.put("system", {"id": "staff", "account": account_id})
+
+    # ---------------------------------------------------------------- invitations
+    def _staff(self, account_id: str) -> dict:
+        account = self._account(account_id)
+        if not account.get("staff"):
+            raise NotFound
+        return account
+
+    def invite(self, account_id: str, email: str, note: str = "") -> dict:
+        """One link for one customer: works once, for their email only, for a week. We keep only its hash."""
+        self._staff(account_id)
+        email = email.strip().lower()
+        if not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", email):
+            raise Problem("Please enter the customer's email address.")
+        if self.store.get("email", digest(email)):
+            raise Problem("This customer already has an account.")
+        with self._locks["invite"]:
+            for old in self.store.list("invite", "invite"):
+                if old["email"] == email and old["status"] == "open":  # a new link replaces the old one
+                    self.store.put("invite", {**old, "status": "cancelled"}, 90 * 86400)
+            iid, secret, now = secrets.token_hex(8), secrets.token_urlsafe(32), time.time()
+            self.store.put(
+                "invite",
+                {"id": iid, "kind": "invite", "ts": now, "hash": digest(secret), "email": email, "note": note.strip(), "expires": now + INVITE_DAYS * 86400, "status": "open"},
+                90 * 86400,
+            )
+        # After the #, so the secret part never reaches a server log.
+        return {"id": iid, "url": f"{self.cfg.public_url}/#join-{iid}-{secret}", "days": INVITE_DAYS}
+
+    def _invite(self, token: str) -> dict | None:
+        m = re.fullmatch(r"([0-9a-f]{16})-([\w-]{20,80})", token or "", re.ASCII)
+        doc = m and self.store.get("invite", m[1])
+        ok = doc and hmac.compare_digest(doc["hash"], digest(m[2])) and doc["status"] == "open" and time.time() < doc["expires"]
+        return doc if ok else None
+
+    def invited_email(self, token: str) -> str:
+        found = self._invite(token)
+        if not found:
+            raise Problem("This invitation is used, cancelled or too old. Ask us for a new one.", 404)
+        return found["email"]
+
+    def invites(self, account_id: str) -> list[dict]:
+        self._staff(account_id)
+        now = time.time()
+        return [
+            {k: i.get(k) for k in ("id", "email", "note", "ts", "expires", "used_at")} | {"status": "expired" if i["status"] == "open" and now >= i["expires"] else i["status"]}
+            for i in self.store.list("invite", "invite")
+        ]
+
+    def cancel_invite(self, account_id: str, invite_id: str) -> None:
+        self._staff(account_id)
+        with self._locks["invite"]:
+            found = self.store.get("invite", invite_id)
+            if not found or found["status"] != "open":
+                raise NotFound
+            self.store.put("invite", {**found, "status": "cancelled"}, 90 * 86400)
+
+    # ---------------------------------------------------------------- signing in
+    def _open_account(self, email: str, password: str, name: str, device: str, staff: bool) -> tuple[str, str]:
         email, name = email.strip().lower(), name.strip()
         if not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", email):
             raise Problem("Please enter a valid email address.")
@@ -130,10 +223,12 @@ class Service:
             {
                 "id": "account", "email": email, "name": name, "password": hash_password(password),
                 "recovery": digest(recovery.replace("-", "")), "plan": self.cfg.trial_plan, "trial": True,
-                "created": time.time(), "failed": 0, "locked_until": 0,
+                "created": time.time(), "failed": 0, "locked_until": 0, "staff": staff,
             },
         )
-        return self._new_session(account_id), recovery
+        if staff:
+            self.store.put("system", {"id": "staff", "account": account_id})
+        return self._new_session(account_id, device), recovery
 
     @staticmethod
     def _recovery() -> str:
@@ -150,13 +245,13 @@ class Service:
         account = found and self.store.get(acct(found["account"]), "account")
         return (found["account"], account) if account else None
 
-    def _new_session(self, account_id: str) -> str:
-        sid, secret = secrets.token_hex(8), secrets.token_urlsafe(32)
-        self.store.put(acct(account_id), {"id": f"session-{sid}", "kind": "session", "ts": time.time(), "hash": digest(secret)}, SESSION_SECONDS)
+    def _new_session(self, account_id: str, device: str = "") -> str:
+        sid, secret, now = secrets.token_hex(8), secrets.token_urlsafe(32), time.time()
+        self.store.put(acct(account_id), {"id": f"session-{sid}", "kind": "session", "ts": now, "seen": now, "device": device, "hash": digest(secret)}, SESSION_SECONDS)
         return f"{account_id}.{sid}.{secret}"
 
-    def login(self, email: str, password: str) -> str:
-        """Five wrong passwords lock the account for 15 minutes."""
+    def login(self, email: str, password: str, code: str = "", device: str = "") -> str:
+        """Five wrong passwords or codes lock the account for 15 minutes."""
         wrong = Problem("Wrong email or password. After 5 wrong tries the account is locked for 15 minutes.", 401)
         found = self._account_by_email(email)
         if not found:
@@ -173,19 +268,79 @@ class Service:
                         account.update(failed=0, locked_until=now + 900)
                     self.store.put(acct(account_id), account)
                 raise wrong
-            if account["failed"]:
+            if account.get("totp"):
+                code = re.sub(r"\s", "", code)
+                if not code:
+                    raise Problem("Now type the 6-digit code from your authenticator app.", 401, need="code")
+                step = totp.match(account["totp"], code, account["totp_step"])
+                if step is None:
+                    account["failed"] += 1
+                    if account["failed"] >= 5:
+                        account.update(failed=0, locked_until=now + 900)
+                    self.store.put(acct(account_id), account)
+                    raise Problem("That code is not right. Wait for the next one and try again.", 401, need="code")
+                account["totp_step"] = step
+            if account["failed"] or account.get("totp"):
                 account["failed"] = 0
                 self.store.put(acct(account_id), account)
-        return self._new_session(account_id)
+        return self._new_session(account_id, device)
+
+    # ---------------------------------------------------------------- second sign-in step
+    def totp_start(self, account_id: str) -> dict:
+        with self._locks[account_id]:
+            account = self._account(account_id)
+            if account.get("totp"):
+                raise Problem("The second step is already on.")
+            account["totp_new"] = totp.new_secret()
+            self.store.put(acct(account_id), account)
+        return {"secret": account["totp_new"], "url": totp.address(account["totp_new"], account["email"], self.cfg.product_name)}
+
+    def totp_on(self, account_id: str, code: str) -> None:
+        """Only a working code switches it on, so nobody locks themselves out."""
+        with self._locks[account_id]:
+            account = self._account(account_id)
+            step = account.get("totp_new") and totp.match(account["totp_new"], re.sub(r"\s", "", code))
+            if not step:
+                raise Problem("That code is not right. Check that the app shows this account, and try the next code.")
+            account.update(totp=account.pop("totp_new"), totp_step=step)
+            self.store.put(acct(account_id), account)
+
+    def totp_off(self, account_id: str, password: str) -> None:
+        with self._locks[account_id]:
+            account = self._account(account_id)
+            if not check_password(password, account["password"]):
+                raise Problem("Your password is not right.")
+            account.pop("totp", None)
+            self.store.put(acct(account_id), account)
+
+    # ---------------------------------------------------------------- signed-in devices
+    def sessions(self, account_id: str, sid: str) -> list[dict]:
+        return [
+            {"id": s["id"].removeprefix("session-"), "device": s.get("device") or "Unknown device", "since": s["ts"], "seen": s.get("seen", s["ts"]), "this": s["id"] == f"session-{sid}"}
+            for s in self.store.list(acct(account_id), "session")
+        ]
+
+    def end_session(self, account_id: str, which: str) -> None:
+        if not re.fullmatch(r"[0-9a-f]{16}", which) or not self.store.get(acct(account_id), f"session-{which}"):
+            raise NotFound
+        self.logout(account_id, which)
 
     def session(self, token: str) -> tuple[str, str] | None:
         """(account id, session id) for a valid session cookie."""
         m = re.fullmatch(r"([0-9a-f]{16})\.([0-9a-f]{16})\.([\w-]{20,80})", token or "", re.ASCII)
         doc = m and self.store.get(acct(m[1]), f"session-{m[2]}")
-        return (m[1], m[2]) if doc and hmac.compare_digest(doc["hash"], digest(m[3])) else None
+        if not doc or not hmac.compare_digest(doc["hash"], digest(m[3])):
+            return None
+        if time.time() - doc.get("seen", 0) > 3600:  # an hour is exact enough, and saves writes
+            self.store.put(acct(m[1]), {**doc, "seen": time.time()}, SESSION_SECONDS)
+        return m[1], m[2]
 
     def logout(self, account_id: str, sid: str) -> None:
+        """A signed-out device must not ring either."""
         self.store.delete(acct(account_id), f"session-{sid}")
+        for p in self.store.list(acct(account_id), "push"):
+            if p.get("session") == sid:
+                self.store.delete(acct(account_id), p["id"])
 
     def _end_sessions(self, account_id: str, keep: str = "") -> None:
         for s in self.store.list(acct(account_id), "session"):
@@ -195,8 +350,9 @@ class Service:
             if p.get("session") != keep:
                 self.store.delete(acct(account_id), p["id"])
 
-    def reset(self, email: str, recovery: str, password: str) -> tuple[str, str]:
-        """A new password with the recovery code, which is then replaced. Returns (session, new code)."""
+    def reset(self, email: str, recovery: str, password: str, device: str = "") -> tuple[str, str]:
+        """A new password with the recovery code, which is then replaced. Returns (session, new code).
+        It also switches the second step off: this is the way back in when the authenticator is lost."""
         self._check_new_password(password)
         found = self._account_by_email(email)
         given = digest(re.sub(r"[\s-]", "", recovery).upper())
@@ -206,9 +362,10 @@ class Service:
         with self._locks[account_id]:
             account, code = self._account(account_id), self._recovery()
             account.update(password=hash_password(password), recovery=digest(code.replace("-", "")), failed=0, locked_until=0)
+            account.pop("totp", None)
             self.store.put(acct(account_id), account)
             self._end_sessions(account_id)
-        return self._new_session(account_id), code
+        return self._new_session(account_id, device), code
 
     def change_password(self, account_id: str, sid: str, old: str, new: str) -> None:
         self._check_new_password(new)
@@ -235,6 +392,8 @@ class Service:
                 self._drop_devices(site)
             for key in [k for k in self._due if k[0] == account_id]:
                 self._forget(key)
+            if account.get("staff"):
+                self.store.delete("system", "staff")  # the setup code works again
             self.store.delete("email", digest(account["email"]))
             self.store.drop(acct(account_id))
 
@@ -261,7 +420,7 @@ class Service:
 
     @staticmethod
     def _active_cameras(sites: list[dict]) -> int:
-        return sum(c["active"] for s in sites for c in s["cameras"].values())
+        return sum(c["active"] and not c.get("lost") for s in sites for c in s["cameras"].values())
 
     def _usage(self, account_id: str) -> dict:
         doc_id = f"usage-{datetime.now(ZoneInfo('Asia/Kolkata')):%Y-%m}"
@@ -394,12 +553,15 @@ class Service:
             self.store.put(acct(account_id), site)
 
     # ---------------------------------------------------------------- site phones
-    def link_code(self, account_id: str, site_id: str) -> dict:
+    def link_code(self, account_id: str, site_id: str, replaces: str = "") -> dict:
+        """With `replaces` (one of the site's phones), the new phone takes over that phone's cameras."""
+        if replaces and replaces not in self._site(account_id, site_id)["devices"]:
+            raise NotFound
         self._site(account_id, site_id)
         for _ in range(5):
             code = f"{secrets.randbelow(10**8):08d}"
             try:
-                self.store.create("link", {"id": code, "account": account_id, "site": site_id}, LINK_SECONDS)
+                self.store.create("link", {"id": code, "account": account_id, "site": site_id, "replaces": replaces}, LINK_SECONDS)
                 return {"code": code, "url": f"{self.cfg.public_url}/link?code={code}", "seconds": LINK_SECONDS}
             except Exists:
                 continue
@@ -423,28 +585,76 @@ class Service:
                 {
                     "id": device_id, "kind": "device", "ts": now, "hash": digest(secret), "account": account_id, "site": found["site"],
                     "name": device_name.strip() or "Site phone", "version": version, "last_seen": now, "silent": False,
+                    "replaces": found.get("replaces") if found.get("replaces") in site["devices"] else "",
                 },
             )
             site["devices"].append(device_id)
             self.store.put(acct(account_id), site)
-        return {"key": f"{device_id}.{secret}", "site_name": site["name"], "server": self.cfg.public_url, "heartbeat_seconds": self.cfg.heartbeat_seconds}
+        old = self.store.get("device", found["replaces"]) if found.get("replaces") else None
+        cameras = [{"id": c["cid"], "name": c["name"], "channel": c.get("channel")} for k, c in site["cameras"].items() if c.get("lost") or (old and k.startswith(old["id"] + "-"))]
+        extra = {"replaces": {"name": old["name"] if old else "", "cameras": cameras}} if cameras or old else {}
+        return {**extra, "key": f"{device_id}.{secret}", "site_name": site["name"], "server": self.cfg.public_url, "heartbeat_seconds": self.cfg.heartbeat_seconds}
 
     def device_for_key(self, key: str) -> dict | None:
         m = re.fullmatch(r"([0-9a-f]{16})\.([\w-]{20,80})", key or "", re.ASCII)
         doc = m and self.store.get("device", m[1])
-        return doc if doc and hmac.compare_digest(doc["hash"], digest(m[2])) else None
+        if not doc or not hmac.compare_digest(doc["hash"], digest(m[2])):
+            return None
+        if doc["kind"] == "replaced":
+            raise Problem("Another phone has taken over from this one.", 401, reason="replaced")
+        return doc
 
     def remove_device(self, account_id: str, site_id: str, device_id: str) -> None:
         with self._locks[account_id]:
             site = self._site(account_id, site_id)
             if device_id not in site["devices"]:
                 raise NotFound
-            self.store.delete("device", device_id)
-            site["devices"].remove(device_id)
-            for cam in [k for k in site["cameras"] if k.startswith(device_id + "-")]:
-                self._drop_photo(account_id, self._still(site_id, cam))
-                del site["cameras"][cam]
+            self._retire(site, device_id)
             self.store.put(acct(account_id), site)
+
+    def _retire(self, site: dict, device_id: str, replaced: bool = False) -> None:
+        """The phone's key stops working at once. Its cameras keep their settings and wait for the next phone."""
+        old = self.store.get("device", device_id)
+        self.store.delete("device", device_id)
+        if old and replaced:  # lets that phone know it may stop; on any other refusal it keeps watching
+            self.store.put("device", {"id": device_id, "kind": "replaced", "ts": time.time(), "hash": old["hash"]}, 90 * 86400)
+        site["devices"].remove(device_id)
+        for k, c in site["cameras"].items():
+            if k.startswith(device_id + "-"):
+                c.update(lost=True, online=False)
+
+    def _take_over(self, account_id: str, site: dict, device: dict, now: float) -> None:
+        """The new phone has shown that it works: now, and not before, the old one is retired."""
+        old = self.store.get("device", device["replaces"])
+        device["replaces"] = ""
+        self.store.put("device", device)
+        if old and old["id"] in site["devices"]:
+            self._retire(site, old["id"], replaced=True)
+            self._new_alert(
+                account_id, device["site"], site, "alert-" + secrets.token_hex(12), now, "info", now, kind="health",
+                text=f"{device['name']} has taken over from {old['name']}. Check that every camera is watching.",
+            )
+
+    def _found_again(self, account_id: str, site: dict, key: str, cid: str, name: str) -> dict | None:
+        """A camera that an earlier phone watched, by its id or else its name: it keeps its settings."""
+        lost = [(k, c) for k, c in site["cameras"].items() if c.get("lost")]
+        hit = next((x for x in lost if x[1]["cid"] == cid), None) or next((x for x in lost if x[1]["name"] == name), None)
+        if not hit:
+            return None
+        old_key, cam = hit
+        if cam["active"]:
+            others = [s for s in self._sites(account_id) if s["id"] != site["id"]] + [site]
+            if self._active_cameras(others) >= self._plan(self._account(account_id))["cameras"]:
+                cam.update(active=False, over_plan=True)
+        site_id = site["id"].removeprefix("site-")
+        photo = self._get_photo(account_id, self._still(site_id, old_key))
+        if photo:
+            self._put_photo(account_id, self._still(site_id, key), photo, self.cfg.retention_days * 86400)
+            self._drop_photo(account_id, self._still(site_id, old_key))
+        del site["cameras"][old_key]
+        cam.update(cid=cid, lost=False)
+        site["cameras"][key] = cam
+        return cam
 
     @staticmethod
     def _camera_key(device_id: str, cid: str) -> str:
@@ -452,6 +662,8 @@ class Service:
         return f"{device_id}-{cid if re.fullmatch(r'[A-Za-z0-9_-]{1,40}', cid, re.ASCII) else digest(cid)[:16]}"
 
     def _add_camera(self, account_id: str, site: dict, key: str, cid: str, name: str) -> dict | None:
+        if again := self._found_again(account_id, site, key, cid, name):
+            return again
         if len(site["cameras"]) >= MAX_CAMERAS_PER_SITE:
             return None
         plan = self._plan(self._account(account_id))
@@ -480,6 +692,11 @@ class Service:
             self.store.put("device", stored)
             cameras = body.get("cameras")
             offline = set(body.get("cameras_offline") or [])
+            if stored.get("replaces"):
+                works = any(c.get("online", True) and c.get("on", True) for c in cameras) if cameras is not None else body.get("cameras_total", 0) > len(offline)
+                if not works:  # still being set up: the old phone keeps watching, and its settings stay with it
+                    return {"ok": True, "site_name": site["name"], "heartbeat_seconds": self.cfg.heartbeat_seconds, "muted": []}
+                self._take_over(account_id, site, stored, now)
             if cameras is None:  # the older format names only the cameras that are down
                 cameras = [{"name": n, "online": False} for n in offline]
                 for k, c in site["cameras"].items():
@@ -499,6 +716,8 @@ class Service:
                 if cam:
                     if cam["label"] == cam["name"]:
                         cam["label"] = c["name"]
+                    if c.get("channel") is not None:
+                        cam["channel"] = c["channel"]
                     cam.update(name=c["name"], online=c.get("online", True), on=c.get("on", True))
             self.store.put(acct(account_id), site)
         if was_silent:
@@ -562,7 +781,11 @@ class Service:
             ts = now - age
             stored = self.store.get("device", device["id"])
             if stored:
-                self.store.put("device", {**stored, "last_seen": max(now, stored["last_seen"])})
+                stored["last_seen"] = max(now, stored["last_seen"])
+                self.store.put("device", stored)
+                if stored.get("replaces") and r["kind"] == "detection" and not r.get("test"):
+                    self._take_over(account_id, site, stored, now)
+                    self.store.put(acct(account_id), site)
             if r["kind"] == "health":
                 self._new_alert(account_id, site_id, site, alert_id, ts, "info", now, kind="health", text=r.get("text", ""))
                 return {**answer, "new": True}
@@ -783,7 +1006,7 @@ class Service:
 
     def find_silent(self, now: float) -> None:
         for d in self.store.list("device", "device"):
-            if d["silent"] or now - d["last_seen"] < self.cfg.silent_seconds:
+            if d["silent"] or d.get("replaces") or now - d["last_seen"] < self.cfg.silent_seconds:
                 continue
             with self._locks[d["account"]]:
                 fresh = self.store.get("device", d["id"])
@@ -868,10 +1091,10 @@ class Service:
         for s in self._sites(account_id):
             devices = []
             for d in filter(None, (self.store.get("device", i) for i in s["devices"])):
-                view = {k: d.get(k) for k in ("id", "name", "version", "last_seen", "battery", "charging", "temp_c")}
+                view = {k: d.get(k) for k in ("id", "name", "version", "last_seen", "battery", "charging", "temp_c", "replaces")}
                 devices.append(view | {"online": now - d["last_seen"] < self.cfg.silent_seconds, "heard": "battery" in d or bool(s["cameras"])})
             up = {d["id"] for d in devices if d["online"]}
-            cameras = [{"id": k, **{x: v for x, v in c.items() if x != "cid"}, "phone_online": k.split("-")[0] in up} for k, c in s["cameras"].items()]
+            cameras = [{"id": k, **{x: v for x, v in c.items() if x != "cid"}, "lost": bool(c.get("lost")), "phone_online": k.split("-")[0] in up} for k, c in s["cameras"].items()]
             sites.append(
                 {
                     "id": s["id"].removeprefix("site-"), "name": s["name"], "timezone": s["timezone"],
@@ -881,7 +1104,8 @@ class Service:
             )
         return {
             "now": now,
-            "account": {"name": account["name"], "email": account["email"], "plan": account["plan"], "trial": account["trial"]},
+            "account": {"name": account["name"], "email": account["email"], "plan": account["plan"], "trial": account["trial"], "two_step": bool(account.get("totp")), "staff": bool(account.get("staff"))},
+            "needs_setup": self.needs_setup(),
             "usage": {"alerts": self._usage(account_id)["alerts"], "cameras": self._active_cameras(self._sites(account_id))},
             "sites": sites,
             "alerts": self.alerts(account_id),

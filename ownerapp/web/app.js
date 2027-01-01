@@ -50,7 +50,7 @@ const server = {
       r = await fetch('/api' + path, { method, headers: { 'X-WatchDog': '1', ...(body ? { 'Content-Type': 'application/json' } : {}) }, body: body && JSON.stringify(body) })
     } catch { throw Object.assign(new Error('No connection. Check the internet and try again.'), { status: 0 }) }
     const data = await r.json().catch(() => ({}))
-    if (!r.ok) throw Object.assign(new Error(data.detail || 'That did not work. Please try again.'), { status: r.status })
+    if (!r.ok) throw Object.assign(new Error(data.detail || 'That did not work. Please try again.'), { status: r.status, need: data.need })
     return data
   },
   photo: (alert, n) => `/api/alerts/${alert.id}/photo/${n}`,
@@ -59,7 +59,7 @@ const server = {
 const api = window.DEMO || server
 const get = p => api.call('GET', p), post = (p, b) => api.call('POST', p, b)
 
-let C, S, siteId = store.get('site'), filter = 'all', older = [], noMore = false, seenAlarms = new Set(), installer = null, pushOn = false
+let made, C, S, siteId = store.get('site'), filter = 'all', older = [], noMore = false, seenAlarms = new Set(), installer = null, pushOn = false
 const site = () => S.sites.find(s => s.id === siteId) || S.sites[0]
 const plan = () => C.plans.find(p => p.id === S.account.plan) || C.plans[0]
 const route = () => location.hash.slice(1) || 'home'
@@ -94,6 +94,7 @@ const siteChips = () => S.sites.length > 1 && h`<div class="sites wide-scroll" r
 
 /** What a camera is doing, in the person's words. */
 function camState(c) {
+  if (c.lost) return ['bad', 'No phone watches it']
   if (!c.active) return ['idle', c.over_plan ? 'Off, over your plan' : 'Off']
   if (!c.on) return ['idle', 'Off on the site phone']
   if (!c.phone_online) return ['bad', 'Site phone is silent']
@@ -125,9 +126,10 @@ const PAGES = {
     if (!s) return h`<div class="band dark" style="min-height:100%"><h1>Welcome, ${S.account.name.split(' ')[0]}</h1><p class="soft" style="margin-top:10px">Five steps, about ten minutes. You can stop and carry on later.</p>${setup()}</div>`
     const open = S.alerts.filter(a => a.status === 'open' && a.type === 'detection')
     const silent = s.devices.filter(d => !d.online), on = s.cameras.filter(c => camState(c)[0] === ''), bad = s.cameras.filter(c => camState(c)[0] === 'bad')
-    const head = !s.devices.length ? 'Nobody is watching yet' : silent.length ? 'The site phone is silent' : !s.cameras.length ? 'Phone linked, no cameras yet'
+    const head = !s.devices.length ? s.cameras.length ? 'Nobody is watching' : 'Nobody is watching yet' : silent.length ? 'The site phone is silent' : !s.cameras.length ? 'Phone linked, no cameras yet'
       : !on.length ? 'No camera is watching' : `${n1(on.length, 'camera')} ${on.length === 1 ? 'is' : 'are'} watching`
     const under = silent.length ? `No word from ${silent[0].name} since ${ago(silent[0].last_seen)}. Check its charger and the site's internet. Alerts can't reach you until it is back.`
+      : bad.some(c => c.lost) ? `${bad.filter(c => c.lost).map(c => c.label).join(', ')}: no phone watches ${bad.filter(c => c.lost).length === 1 ? 'it' : 'them'} now. Add the camera in the site app. Its settings are kept.`
       : bad.length ? `${bad.map(c => c.label).join(', ')}: no picture. Check the camera's power and cable.` : s.paused_until ? '' : open.length ? '' : s.devices.length ? `All quiet at ${s.name}.` : `Set up ${s.name} below.`
     const recent = S.alerts.filter(a => a.site === s.id).slice(0, 5)
     const last = s.devices.map(d => d.last_seen).sort((a, b) => b - a)[0]
@@ -200,14 +202,17 @@ const PAGES = {
         ${line('Alarm sound', 'Hear how loud it is.', b('sound', 'Play it'))}
         ${installer ? line('Install the app', 'Puts it on your home screen.', b('install', 'Install')) : ''}</section>
       ${s ? h`<section class="set"><h2>${s.name}</h2>
-        ${s.devices.map(d => line(d.name, `${d.online ? 'Site phone, working' : 'Site phone, silent'}. Last report ${ago(d.last_seen)}.${d.battery != null ? ` Battery ${d.battery}%.` : ''}${d.temp_c ? ` ${Math.round(d.temp_c)} °C.` : ''}`, b('unlink', 'Unlink', d.id)))}
+        ${s.devices.map(d => line(d.name, d.replaces ? `Taking over from ${s.devices.find(x => x.id === d.replaces)?.name || 'the old phone'}. It starts when its first camera works. Until then the old phone keeps watching.` : `${d.online ? 'Site phone, working' : 'Site phone, silent'}. Last report ${ago(d.last_seen)}.${d.battery != null ? ` Battery ${d.battery}%.` : ''}${d.temp_c ? ` ${Math.round(d.temp_c)} °C.` : ''}`, d.replaces ? '' : b('replace', 'Replace', d.id), b('unlink', 'Unlink', d.id)))}
         ${line(s.devices.length ? 'Another site phone' : 'Site phone', s.devices.length ? 'One phone can watch about ten cameras. Add a second for more.' : 'The phone that stays at the site and watches the cameras.', b('link', 'Link a phone'))}
         ${line('Name of the site', s.name, b('rename-site', 'Rename'))}
         ${line('Remove this site', 'Deletes its cameras, people and alerts.', b('delete-site', 'Remove'))}</section>` : ''}
+      ${S.account.staff || S.needs_setup ? h`<section class="set"><h2>Customers</h2>${S.account.staff ? line('Invitations', 'One personal link for each customer. Only you see this.', b('invites', 'See all'), b('invite', 'Invite a customer')) : line('Is this your business?', 'With the setup code you can invite customers from this account.', b('staff', 'Enter setup code'))}</section>` : ''}
       <section class="set"><h2>Account</h2>
         ${line('Plan', `${plan().name}${S.account.trial ? ', trial' : ''}`, h`<a class="btn small quiet" href="#plan">See plans</a>`)}
         ${line('Another site', 'A second resort, house or truck.', b('add-site', 'Add a site'))}
         ${line(S.account.name, S.account.email, b('rename-me', 'Change name'), b('password', 'Change password'))}
+        ${line('Second sign-in step', S.account.two_step ? 'On. Signing in also needs a code from your authenticator app.' : 'Off. Switch it on, so that a stolen password is not enough.', b(S.account.two_step ? 'two-off' : 'two-on', S.account.two_step ? 'Switch off' : 'Switch on'))}
+        ${line('Signed-in devices', 'New laptop or mobile? Just sign in there. Sign out the old one here.', b('devices', 'See devices'))}
         ${line('Sign out', 'This phone stops ringing until you sign in again.', b('logout', 'Sign out'))}
         ${line('Delete account', 'Removes everything we store about you, at once.', b('delete-me', 'Delete'))}</section></div>`
   },
@@ -229,13 +234,13 @@ function sheet(title, body, onClose) {
   d.scrollTop = 0
 }
 const closeSheet = () => { if ($('#sheet').open) $('#sheet').close() }
-$('#sheet').addEventListener('close', () => { const f = onSheetClose; onSheetClose = null; $('#sheet').innerHTML = ''; f?.(); if (route().startsWith('alert-')) history.replaceState(null, '', '#alerts') })
+$('#sheet').addEventListener('close', () => { if ($('#sheet').open) return; const f = onSheetClose; onSheetClose = null; $('#sheet').innerHTML = ''; f?.(); if (route().startsWith('alert-')) history.replaceState(null, '', '#alerts') })
 
 const field = (name, label, attrs = '', hint = '') => h`<label class="f" for="f-${name}">${label}${hint ? h`<small>${hint}</small>` : ''}<input id="f-${name}" name="${name}" ${raw(attrs)}></label>`
 const forms = {}
 /** A form in a dialog. `send` gets the values; what it returns is shown as the message after closing. */
 function ask(title, fields, button, send, opts = {}) {
-  forms.sheet = send
+  forms.sheet = send; forms.then = opts.then
   sheet(title, h`<form data-form="sheet">${fields}<p class="err" role="alert"></p><button class="btn wide ${opts.fire ? 'fire' : ''}">${button}</button></form>${opts.after || ''}`)
 }
 const val = s => flat(s) // for use inside attribute strings
@@ -289,14 +294,39 @@ const ACTIONS = {
   'add-site': () => ask(S.sites.length ? 'Add a site' : 'Name your site', field('name', 'Name', 'required maxlength="100" placeholder="Moharli Resort" autocomplete="off"', 'Your people see it in every alert.'), 'Save', async v => { siteId = (await post('/sites', { name: v.name })).id; store.set('site', siteId) }),
   'rename-site': () => ask('Rename the site', field('name', 'Name', `required maxlength="100" value="${val(site().name)}"`), 'Save', v => api.call('PATCH', '/sites/' + site().id, { name: v.name })),
   'delete-site': () => ask(`Remove ${site().name}?`, h`<p>This deletes its cameras, people and saved alerts, and unlinks its phone. It cannot be undone.</p>`, 'Remove the site', () => api.call('DELETE', '/sites/' + site().id), { fire: 1 }),
-  unlink: d => ask('Unlink this phone?', h`<p>It stops reporting at once and its cameras go from your list. To use it again, link it with a new code.</p>`, 'Unlink', () => api.call('DELETE', `/sites/${site().id}/devices/${d.id}`), { fire: 1 }),
-  async link() {
-    const s = site(), before = new Set(s.devices.map(d => d.id)), r = await post(`/sites/${s.id}/link-code`)
+  unlink: d => ask('Unlink this phone?', h`<p>It stops reporting at once, and nobody watches its cameras until you link a phone again. Their settings are kept. Use this when the phone is lost or stolen. For a planned change, choose Replace.</p>`, 'Unlink', () => api.call('DELETE', `/sites/${site().id}/devices/${d.id}`), { fire: 1 }),
+  'two-on': async () => {
+    const r = await post('/two-step/start')
+    ask('Second sign-in step', h`<ol class="how"><li>Install an authenticator app, such as Google Authenticator. It is free.</li><li>In it, add an account and scan this picture. On this same phone, copy the key instead.</li><li>Type the 6 digits it shows.</li></ol>
+      <div class="row" style="gap:20px"><img class="qr" src="${r.qr}" alt="QR code for the authenticator app"><p class="small" style="flex:1 1 150px;user-select:all;overflow-wrap:anywhere">${r.secret.match(/.{1,4}/g).join(' ')}</p></div>${field('code', '6-digit code', 'inputmode="numeric" autocomplete="one-time-code" required maxlength="8"')}<p class="small soft">If you lose the app, your recovery code still lets you in.</p>`, 'Switch on', v => post('/two-step/on', { code: v.code }))
+  },
+  'two-off': () => ask('Switch off the second step?', field('password', 'Your password', 'type="password" required autocomplete="current-password"'), 'Switch off', v => post('/two-step/off', { password: v.password }), { fire: 1 }),
+  async devices() {
+    const list = (await get('/sessions')).sessions
+    sheet('Signed-in devices', h`<ul class="told">${list.map(x => h`<li style="align-items:center"><span><b>${x.device}</b><br><span class="small soft">${x.this ? 'This device' : `Last used ${ago(x.seen)}`}, signed in ${dayOf(x.since)}</span></span>${x.this ? '' : h`<button class="btn small quiet" data-do="end-session" data-id="${x.id}">Sign out</button>`}</li>`)}</ul>
+      <p class="small soft">You don't know one of these? Sign it out and change your password.</p>${list.length > 1 ? h`<button class="btn quiet wide" data-do="end-others">Sign out all others</button>` : ''}`)
+  },
+  async 'end-session'(d) { await api.call('DELETE', '/sessions/' + d.id); await ACTIONS.devices(); await refresh(); toast('Signed out. That device no longer rings.') },
+  async 'end-others'() { await post('/sessions/end-others'); await ACTIONS.devices(); await refresh(); toast('All other devices are signed out.') },
+  staff: () => ask('Your business account', field('code', 'Setup code', 'required maxlength="100" autocomplete="off"', 'The Azure setup printed it. It works once.'), 'Continue', v => post('/staff', { code: v.code })),
+  invite: () => ask('Invite a customer', h`${field('email', "Customer's email", 'type="email" required maxlength="200" autocomplete="off"', 'The invitation works for this address only.')}${field('note', 'Note for you', 'maxlength="100" autocomplete="off" placeholder="Moharli resort"')}`, 'Make the link', async v => { made = { ...await post('/invites', { email: v.email, note: v.note }), email: v.email } }, { then: () => {
+    const text = `You are invited to ${C.product}. Open your personal link within ${made.days} days: ${made.url}`
+    sheet('Send this link', h`<p>For <b>${made.email}</b> only. It opens one account, works once and ends after ${made.days} days.</p><p class="note small" style="user-select:all;overflow-wrap:anywhere" id="invite-url">${made.url}</p><div class="row"><button class="btn" data-do="copy" data-text="${made.url}">Copy link</button><a class="btn quiet" href="https://wa.me/?text=${encodeURIComponent(text)}" target="_blank" rel="noopener">Send by WhatsApp</a></div><p class="small soft">We show the link only now. If it gets lost, invite the customer again and the old link stops working.</p>`)
+  } }),
+  copy: async d => { await navigator.clipboard.writeText(d.text); toast('Copied.') },
+  async invites() {
+    const list = (await get('/invites')).invites, say = { open: ['Not used yet', 'fire'], used: ['Account opened', 'good'], cancelled: ['Cancelled', ''], expired: ['Too old', ''] }
+    sheet('Invitations', h`${list.length ? h`<ul class="told">${list.map(i => h`<li style="align-items:center"><span><b>${i.email}</b><br><span class="small soft">${i.note ? i.note + ', ' : ''}${dayOf(i.ts)}</span></span><span class="row" style="justify-content:flex-end"><span class="badge ${say[i.status][1]}">${say[i.status][0]}</span>${i.status === 'open' ? h`<button class="btn small quiet" data-do="cancel-invite" data-id="${i.id}">Cancel</button>` : ''}</span></li>`)}</ul>` : h`<p class="soft">Nobody is invited yet.</p>`}<button class="btn wide" data-do="invite">Invite a customer</button>`)
+  },
+  async 'cancel-invite'(d) { await api.call('DELETE', '/invites/' + d.id); await ACTIONS.invites(); toast('Cancelled. The link no longer works.') },
+  replace: d => { const p = site().devices.find(x => x.id === d.id); sheet(`Replace ${p.name}`, h`<p>The new phone takes over the camera names, switches and alert times.</p><ol class="how"><li>Put the new phone on a charger, on the same Wi-Fi as the cameras.</li><li>Type the recorder's password on it once more. We never store that password, so we can't copy it.</li><li>The old phone keeps watching until the new one sees a camera. Then it is signed off.</li></ol><button class="btn wide" data-do="link" data-id="${p.id}">Continue</button>`) },
+  async link(d) {
+    const s = site(), before = new Set(s.devices.map(d => d.id)), r = await post(`/sites/${s.id}/link-code`, { replaces: d.id || '' })
     const app = C.site_app_url ? h`<a href="${C.site_app_url}" target="_blank" rel="noopener">Get the site app</a>` : `the ${C.product} site app`
     const timer = setInterval(async () => {
       try { await refresh() } catch { return }
       const now = S.sites.find(x => x.id === s.id)?.devices.find(d => !before.has(d.id))
-      if (now) { clearInterval(timer); sheet('Phone linked', h`<p class="note good"><b>${now.name}</b> now belongs to ${s.name}.</p><p>Next, add the recorder or cameras on that phone. They appear here by themselves.</p><button class="btn wide" data-do="close">Done</button>`) }
+      if (now) { clearInterval(timer); sheet('Phone linked', h`<p class="note good"><b>${now.name}</b> now belongs to ${s.name}.</p><p>${now.replaces ? 'Next, add the recorder on the new phone. As soon as it sees a camera it takes over, and you get a message. Then you can switch the old phone off.' : 'Next, add the recorder or cameras on that phone. They appear here by themselves.'}</p><button class="btn wide" data-do="close">Done</button>`) }
     }, 4000)
     sheet('Link the site phone', h`<ol class="how"><li>On the phone that stays at the site, open ${app}.</li><li>Tap <b>Link this phone</b>.</li><li>Scan this picture or type the code.</li></ol>
       <div class="row" style="gap:20px"><img class="qr" src="${r.qr}" alt="QR code with the link code"><div><p class="code">${r.code.slice(0, 4)}<br>${r.code.slice(4)}</p><p class="small soft">Works once, for ${r.seconds / 60} minutes</p></div></div>
@@ -386,22 +416,29 @@ const SCENE = raw(`<svg viewBox="0 0 800 900" preserveAspectRatio="xMidYMax slic
 <g fill="#0a1712"><path d="M0 790c200-40 560-40 800 0v110H0Z"/><path d="M412 776c6-26 26-38 58-38h86c20 0 32-6 44-18l14-14c4-10 10-16 18-14l4 10 12-2 6 12 16 10c4 8-2 14-12 14l-18 2-20 26 4 52h-16l-8-42-30 12 2 30h-16l-6-34-74-8-12 42h-18l6-54c-10 6-18 22-22 44-4 18-16 26-30 24 16-10 14-34 12-54Z"/></g><circle cx="644" cy="712" r="3" fill="#d9efb8"/>
 <path d="M20 900c10-70 0-120-14-160 34 40 40 90 36 160ZM60 900c0-60 14-96 40-120-16 44-16 80-18 120ZM730 900c0-80 20-130 50-160-14 60-14 110-22 160ZM700 900c0-50-10-80-30-104 34 20 50 56 52 104Z" fill="#050d0a"/></svg>`)
 
-function door(mode = store.get('known') ? 'login' : 'signup', note = '') {
+const joining = () => route().startsWith('join-') ? route().slice(5) : ''
+async function door(mode, note = '') {
   document.title = C.product
-  const mail = field('email', 'Email', 'type="email" required maxlength="200" autocomplete="username"')
+  const token = joining(), open = !C.invite || C.setup
+  let guest = ''
+  if (token && !mode) { try { guest = (await post('/invited', { invite: token })).email; mode = 'signup' } catch (e) { note = e.message } }
+  mode ||= open && !store.get('known') ? 'signup' : 'login'
+  const mail = field('email', 'Email', `type="email" required maxlength="200" autocomplete="username" ${guest ? `readonly value="${val(guest)}"` : ''}`)
   const M = {
-    login: ['Sign in', h`${mail}${field('password', 'Password', 'type="password" required autocomplete="current-password"')}`, 'Sign in', v => post('/login', v)],
-    signup: ['Open an account', h`${field('name', 'Your name', 'required maxlength="100" autocomplete="name"')}${mail}${field('password', 'Password', 'type="password" required minlength="10" autocomplete="new-password"', 'At least 10 characters.')}${C.invite ? field('code', 'Invitation code', 'required maxlength="100" autocomplete="off"', 'You got it from us.') : ''}`, 'Start the free trial', v => post('/signup', v)],
+    login: ['Sign in', h`${mail}${field('password', 'Password', 'type="password" required autocomplete="current-password"')}<div id="step2" hidden>${field('code', '6-digit code', 'inputmode="numeric" autocomplete="one-time-code" maxlength="8"', 'From your authenticator app. Lost it? Use Forgot password with your recovery code.')}</div>`, 'Sign in', v => post('/login', v)],
+    signup: [guest ? 'Welcome. Open your account' : 'Open an account', h`${field('name', 'Your name', 'required maxlength="100" autocomplete="name"')}${mail}${field('password', 'Password', 'type="password" required minlength="10" autocomplete="new-password"', 'At least 10 characters.')}${!guest && C.setup ? field('code', 'Setup code', 'required maxlength="100" autocomplete="off"', 'For the first account, which then invites the customers.') : ''}`, 'Start the free trial', v => post('/signup', { ...v, invite: guest ? token : '' })],
     reset: ['New password', h`${mail}${field('recovery', 'Recovery code', 'required maxlength="30" autocomplete="off" autocapitalize="characters" placeholder="ABCD-EFGH-JKLM-NPQR"', 'You saved it when you opened the account.')}${field('password', 'New password', 'type="password" required minlength="10" autocomplete="new-password"')}`, 'Set the new password', v => post('/reset', v)],
   }[mode]
   forms.door = async v => {
-    const r = await M[3](v)
+    let r
+    try { r = await M[3](v) } catch (e) { if (e.need === 'code') { const f = $('#step2'), first = f.hidden; f.hidden = false; $('input', f).focus(); if (first) e.message = '' } throw e }
+    if (joining()) history.replaceState(null, '', '/')
     store.set('known', 1); await start()
     if (r.recovery) sheet('Save this recovery code', h`<p>It is the only way back in if you forget your password. Take a screenshot or write it down.</p><p class="recovery">${r.recovery}</p><p class="small soft">We show it only now.</p><button class="btn wide" data-do="close">I have saved it</button>`)
   }
   $('#app').innerHTML = h`<div class="door"><div class="scene">${SCENE}<p class="logo"><img src="${api.icon || '/icon.svg'}" alt="">${C.product}</p><div><h1>Know what is at your gate tonight</h1><p style="margin-top:10px;max-width:40ch">Your own cameras, watched all night. You are called when a leopard, a tiger or a stranger comes.</p></div></div>
     <div class="form"><div><h2 style="font-size:30px">${M[0]}</h2>${note ? h`<p class="note">${note}</p>` : ''}<form data-form="door">${M[1]}<p class="err" role="alert"></p><button class="btn wide">${M[2]}</button></form>
-    <div class="row" style="gap:0 22px">${mode !== 'login' ? h`<button class="link" data-do="mode" data-id="login">I have an account</button>` : h`<button class="link" data-do="mode" data-id="signup">Open an account</button><button class="link" data-do="mode" data-id="reset">Forgot password</button>`}<a class="link" href="/demo">Look around first</a></div></div></div></div>`
+    <div class="row" style="gap:0 22px">${mode !== 'login' ? h`<button class="link" data-do="mode" data-id="login">I have an account</button>` : h`${guest || open ? h`<button class="link" data-do="mode" data-id="signup">Open an account</button>` : ''}<button class="link" data-do="mode" data-id="reset">Forgot password</button>`}<a class="link" href="/demo">Look around first</a></div></div></div></div>`
 }
 
 // ------------------------------------------------------------ events
@@ -431,10 +468,10 @@ document.addEventListener('submit', async e => {
   try {
     const kind = f.dataset.form
     await forms[kind](v)
-    if (kind === 'sheet') { closeSheet(); if (S) { await refresh(); toast('Saved.') } }
+    if (kind === 'sheet') { closeSheet(); const then = forms.then; if (S) { await refresh(); then ? then() : toast('Saved.') } }
   } catch (x) { x.status === 401 && S ? fail(x) : err.textContent = x.message } finally { btn.disabled = false }
 })
-addEventListener('hashchange', () => { if (!S) return; const r = route(); if (r.startsWith('alert-')) { if (!$('main')) draw(); openAlert(r) } else { closeSheet(); draw(); scrollTo(0, 0) } })
+addEventListener('hashchange', () => { if (!S) { if (joining()) door(); return } const r = route(); if (r.startsWith('alert-')) { if (!$('main')) draw(); openAlert(r) } else { closeSheet(); draw(); scrollTo(0, 0) } })
 addEventListener('beforeinstallprompt', e => { e.preventDefault(); installer = e })
 document.addEventListener('visibilitychange', () => { if (!document.hidden && S) refresh().catch(fail) })
 // Only while someone looks: the free server may sleep the rest of the time.
@@ -446,6 +483,7 @@ async function start() {
   pushOn = !window.DEMO && !!(await subscription().catch(() => null)) && Notification.permission === 'granted'
   await refresh()
   if (route().startsWith('alert-')) openAlert(route())
+  if (joining()) { history.replaceState(null, '', '/'); toast('You are signed in already. Sign out first to use an invitation.') }
 }
 (async () => {
   try { C = await get('/config') } catch (e) { $('#app').innerHTML = h`<p class="loading">${e.message} <button class="link" data-do="reload">Try again</button></p>`; return }

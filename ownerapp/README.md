@@ -15,7 +15,13 @@ python -m ownerapp            # http://localhost:8080, data in data/ownerapp.db
 * **Test mode:** calls, WhatsApp, SMS and email reach nobody until a provider is set. Payment is not connected: choosing a
   plan changes it and takes no money. App alarms (Web Push) are real and free.
 * **Before real calls are switched on,** check that a contact's number belongs to someone who agreed to be called. Until
-  then keep `WATCHDOG_SIGNUP_CODE` set, or a stranger could make the server call anybody.
+  then keep `WATCHDOG_SIGNUP_CODE` set, or a stranger could open an account and make the server call anybody.
+* **Accounts:** the setup code opens our own first account, once. That account invites customers: one link each, single use,
+  for one email, seven days. It cannot see a customer's sites. Sign-in can also need an authenticator code.
+* **Customers are kept apart** by storing each in a partition of their own, chosen from the session or phone key and never
+  from the request. `test_every_address_refuses_another_customer` walks every route, also ones added later.
+* **Not done yet:** proof that a customer owns their email address (needs an email provider), encrypting the
+  authenticator keys with a key kept outside the database, and an outside security test.
 * **One process only.** Locks are in memory, so never run two copies on one database.
 * **A free server sleeps.** Phones report hourly, a job wakes the app hourly, and during an alert the app keeps itself awake.
 * **Camera off** takes effect on the server at once; the phone keeps watching, so that switching on again leaves no gap.

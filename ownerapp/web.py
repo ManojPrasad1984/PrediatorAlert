@@ -36,11 +36,30 @@ class Signup(BaseModel):
     password: Text
     name: Short
     code: Short = ""
+    invite: Annotated[str, Field(max_length=120)] = ""
 
 
 class Login(BaseModel):
     email: Text
     password: Text
+    code: Annotated[str, Field(max_length=12)] = ""
+
+
+class Code(BaseModel):
+    code: Short
+
+
+class Token(BaseModel):
+    invite: Annotated[str, Field(max_length=120)]
+
+
+class InviteIn(BaseModel):
+    email: Text
+    note: Short = ""
+
+
+class LinkFor(BaseModel):
+    replaces: Annotated[str, Field(max_length=40)] = ""
 
 
 class Reset(BaseModel):
@@ -112,6 +131,7 @@ class PhoneCamera(BaseModel):
     name: Annotated[str, Field(min_length=1, max_length=100)]
     online: bool = True
     on: bool = True
+    channel: int | None = Field(None, ge=0, le=1000)
 
 
 class Heartbeat(BaseModel):
@@ -164,6 +184,13 @@ class Limiter:
         if len(q) >= most:
             raise Problem("Too many tries. Please wait a few minutes.", 429)
         q.append(now)
+
+
+def device_name(agent: str) -> str:
+    """What the list of signed-in devices shows. Only a hint: a browser can call itself anything."""
+    system = next((n for k, n in (("iPhone", "iPhone"), ("iPad", "iPad"), ("Android", "Android"), ("Windows", "Windows"), ("Mac OS", "Mac"), ("Linux", "Linux")) if k in agent), "")
+    browser = next((n for k, n in (("Edg", "Edge"), ("SamsungBrowser", "Samsung Internet"), ("OPR", "Opera"), ("Firefox", "Firefox"), ("Chrome", "Chrome"), ("CriOS", "Chrome"), ("Safari", "Safari")) if k in agent), "")
+    return " on ".join(x for x in (browser, system) if x) or "Unknown device"
 
 
 def is_jpeg(data: bytes) -> bool:
@@ -223,7 +250,7 @@ def create_app(cfg: Settings | None = None, service: Service | None = None, work
 
     @app.exception_handler(Problem)
     async def _problem(_request: Request, exc: Problem) -> JSONResponse:
-        return JSONResponse({"detail": str(exc)}, exc.status)
+        return JSONResponse({"detail": str(exc), **exc.extra}, exc.status)
 
     @app.exception_handler(RequestValidationError)
     async def _invalid(_request: Request, exc: RequestValidationError) -> JSONResponse:
@@ -244,6 +271,9 @@ def create_app(cfg: Settings | None = None, service: Service | None = None, work
         response.set_cookie(COOKIE, token, max_age=SESSION_SECONDS, httponly=True, secure=secure, samesite="lax")
         return response
 
+    def agent(request: Request) -> str:
+        return device_name(request.headers.get("user-agent", "")[:400])
+
     @app.get("/healthz")
     def healthz() -> dict:
         return {"ok": True, "version": __version__}
@@ -251,7 +281,7 @@ def create_app(cfg: Settings | None = None, service: Service | None = None, work
     @app.get("/api/config")
     def config() -> dict:
         return {
-            "product": cfg.product_name, "plans": cfg.plans, "invite": bool(cfg.signup_code), "pauses": PAUSES, "payments": "test", "site_app_url": cfg.site_app_url,
+            "product": cfg.product_name, "plans": cfg.plans, "invite": bool(cfg.signup_code), "setup": svc.needs_setup(), "pauses": PAUSES, "payments": "test", "site_app_url": cfg.site_app_url,
             "live": {name: ch.live for name, ch in svc.channels.items()}, "push_key": svc.pusher.public,
             "app_first": cfg.app_first_seconds, "confirm": cfg.confirm_seconds, "retention": cfg.retention_days,
         }
@@ -259,18 +289,23 @@ def create_app(cfg: Settings | None = None, service: Service | None = None, work
     @app.post("/api/signup")
     def signup(request: Request, b: Signup) -> JSONResponse:
         limit.check("signup", who(request), 10, 3600)
-        token, recovery = svc.signup(b.email, b.password, b.name, b.code)
+        token, recovery = svc.signup(b.email, b.password, b.name, b.code, b.invite, agent(request))
         return signed_in(token, {"recovery": recovery})
+
+    @app.post("/api/invited")
+    def invited(request: Request, b: Token) -> dict:
+        limit.check("invited", who(request), 20, 600)
+        return {"email": svc.invited_email(b.invite)}
 
     @app.post("/api/login")
     def login(request: Request, b: Login) -> JSONResponse:
         limit.check("login", who(request), 20, 600)
-        return signed_in(svc.login(b.email, b.password))
+        return signed_in(svc.login(b.email, b.password, b.code, agent(request)))
 
     @app.post("/api/reset")
     def reset(request: Request, b: Reset) -> JSONResponse:
         limit.check("reset", who(request), 10, 3600)
-        token, recovery = svc.reset(b.email, b.recovery, b.password)
+        token, recovery = svc.reset(b.email, b.recovery, b.password, agent(request))
         return signed_in(token, {"recovery": recovery})
 
     @app.post("/api/logout")
@@ -303,6 +338,56 @@ def create_app(cfg: Settings | None = None, service: Service | None = None, work
         response.delete_cookie(COOKIE)
         return response
 
+    @app.get("/api/sessions")
+    def sessions(u: User) -> dict:
+        return {"sessions": svc.sessions(*u)}
+
+    @app.delete("/api/sessions/{session}")
+    def end_session(u: User, session: str) -> dict:
+        svc.end_session(u[0], session)
+        return {"ok": True}
+
+    @app.post("/api/sessions/end-others")
+    def end_others(u: User) -> dict:
+        svc._end_sessions(u[0], keep=u[1])
+        return {"ok": True}
+
+    @app.post("/api/two-step/start")
+    def two_step_start(u: User) -> dict:
+        found = svc.totp_start(u[0])
+        return {"secret": found["secret"], "qr": segno.make(found["url"], error="m").svg_data_uri(scale=6, border=2, dark="#10231c", light="#fff")}
+
+    @app.post("/api/two-step/on")
+    def two_step_on(u: User, b: Code) -> dict:
+        limit.check("two-step", u[0], 10, 600)
+        svc.totp_on(u[0], b.code)
+        return {"ok": True}
+
+    @app.post("/api/two-step/off")
+    def two_step_off(u: User, b: DeleteMe) -> dict:
+        limit.check("two-step", u[0], 10, 600)
+        svc.totp_off(u[0], b.password)
+        return {"ok": True}
+
+    @app.post("/api/staff")
+    def staff(request: Request, u: User, b: Code) -> dict:
+        limit.check("signup", who(request), 10, 3600)
+        svc.become_staff(u[0], b.code)
+        return {"ok": True}
+
+    @app.get("/api/invites")
+    def invites(u: User) -> dict:
+        return {"invites": svc.invites(u[0])}
+
+    @app.post("/api/invites")
+    def invite(u: User, b: InviteIn) -> dict:
+        return svc.invite(u[0], b.email, b.note)
+
+    @app.delete("/api/invites/{invite}")
+    def cancel_invite(u: User, invite: str) -> dict:
+        svc.cancel_invite(u[0], invite)
+        return {"ok": True}
+
     @app.post("/api/plan")
     def plan(u: User, b: Plan) -> dict:
         svc.set_plan(u[0], b.plan)
@@ -323,8 +408,8 @@ def create_app(cfg: Settings | None = None, service: Service | None = None, work
         return {"ok": True}
 
     @app.post("/api/sites/{site}/link-code")
-    def link_code(u: User, site: str) -> dict:
-        found = svc.link_code(u[0], site)
+    def link_code(u: User, site: str, b: LinkFor | None = None) -> dict:
+        found = svc.link_code(u[0], site, b.replaces if b else "")
         return {**found, "qr": segno.make(found["url"], error="m").svg_data_uri(scale=6, border=2, dark="#10231c", light="#fff")}
 
     @app.post("/api/sites/{site}/test-alert")

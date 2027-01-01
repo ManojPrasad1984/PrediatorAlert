@@ -5,7 +5,7 @@ import time
 import pytest
 from fastapi.testclient import TestClient
 
-from ownerapp import push
+from ownerapp import push, totp
 from ownerapp.channels import DryChannel
 from ownerapp.service import Service, in_hours
 from ownerapp.settings import Settings
@@ -148,12 +148,203 @@ def test_accounts_are_separate(owner, svc):
     assert state(b)["alerts"] == [] and state(owner)["alerts"][0]["status"] == "open"
 
 
-def test_invitation_code():
-    s = Service(Settings(signup_code="tadoba"), SqliteStore(":memory:"))
-    c = TestClient(create_app(service=s, worker=False), headers=H)
-    body = {"email": "a@b.in", "password": "long enough", "name": "A"}
-    assert c.post("/api/signup", json=body).status_code == 422
-    assert c.post("/api/signup", json={**body, "code": " tadoba "}).status_code == 200
+def door(s, **headers):
+    return TestClient(create_app(service=s, worker=False), headers={**H, **headers})
+
+
+def test_one_invitation_per_customer(svc):
+    svc.cfg.signup_code = "tadoba-setup"
+    me = {"email": "me@wd.in", "password": "long enough", "name": "Me"}
+    boss, c = door(svc), door(svc)
+    assert boss.post("/api/signup", json=me).status_code == 422
+    assert boss.post("/api/signup", json={**me, "code": "tadoba-setup"}).status_code == 200
+    # The setup code is used up: it cannot be passed around
+    assert c.post("/api/signup", json={**me, "email": "x@x.in", "code": "tadoba-setup"}).status_code == 422
+    assert not c.get("/api/config").json()["setup"]
+
+    def invite(email):
+        r = boss.post("/api/invites", json={"email": email})
+        assert r.status_code == 200, r.text
+        return r.json()["id"], r.json()["url"].split("#join-")[1]
+
+    _, first = invite("Guest@x.in")
+    iid, token = invite("guest@x.in")
+    guest = {"email": "guest@x.in", "password": "long enough", "name": "G"}
+    assert c.post("/api/invited", json={"invite": first}).status_code == 404  # replaced by the newer one
+    assert c.post("/api/invited", json={"invite": token}).json() == {"email": "guest@x.in"}
+    assert c.post("/api/signup", json={**guest, "email": "thief@x.in", "invite": token}).status_code == 422
+    assert c.post("/api/signup", json={**guest, "invite": token[:-1] + "!"}).status_code == 404
+    assert c.post("/api/signup", json={**guest, "invite": token}).status_code == 200
+    assert door(svc).post("/api/signup", json={**guest, "email": "guest@x.in", "invite": token}).status_code == 404  # once
+    assert boss.post("/api/invites", json={"email": "guest@x.in"}).status_code == 422  # has an account
+    # Customers cannot invite, look at or cancel invitations
+    assert [c.get("/api/invites").status_code, c.post("/api/invites", json={"email": "z@x.in"}).status_code, c.delete(f"/api/invites/{iid}").status_code] == [404] * 3
+    two, token2 = invite("two@x.in")
+    boss.delete(f"/api/invites/{two}")
+    assert c.post("/api/invited", json={"invite": token2}).status_code == 404
+    three, token3 = invite("three@x.in")
+    doc = svc.store.get("invite", three)
+    assert token3.split("-", 1)[1] not in json.dumps(doc)  # only a hash is kept
+    svc.store.put("invite", {**doc, "expires": time.time() - 1})
+    assert c.post("/api/invited", json={"invite": token3}).status_code == 404
+    assert {i["status"] for i in boss.get("/api/invites").json()["invites"]} == {"used", "cancelled", "expired"}
+    # Our own account sees no customer's site or alert
+    c.post("/api/sites", json={"name": "Private"})
+    assert state(boss)["sites"] == []
+
+
+def test_an_older_account_becomes_ours_once(owner, svc):
+    svc.cfg.signup_code = "tadoba-setup"
+    assert state(owner)["needs_setup"]
+    assert owner.post("/api/staff", json={"code": "wrong"}).status_code == 422
+    assert owner.post("/api/staff", json={"code": "tadoba-setup"}).status_code == 200
+    assert state(owner)["account"]["staff"] and owner.post("/api/staff", json={"code": "tadoba-setup"}).status_code == 422
+
+
+def test_second_step(owner, svc):
+    c, me = door(svc), {"email": "a@b.in", "password": "long enough"}
+    secret = owner.post("/api/two-step/start").json()["secret"]
+    assert owner.post("/api/two-step/on", json={"code": "000000"}).status_code == 422
+    assert c.post("/api/login", json=me).status_code == 200  # not on before a code has worked
+    step = int(time.time() // 30)
+    assert owner.post("/api/two-step/on", json={"code": totp.code_at(secret, step - 1)}).status_code == 200
+    r = c.post("/api/login", json=me)
+    assert r.status_code == 401 and r.json()["need"] == "code"
+    assert "need" not in c.post("/api/login", json={**me, "password": "wrong"}).json()  # says nothing before the password is right
+    good = totp.code_at(secret, step)
+    assert c.post("/api/login", json={**me, "code": good}).status_code == 200
+    assert c.post("/api/login", json={**me, "code": good}).status_code == 401  # a code works once
+    for _ in range(5):
+        c.post("/api/login", json={**me, "code": "123"})
+    assert c.post("/api/login", json={**me, "code": totp.code_at(secret, step + 1)}).status_code == 401  # locked
+    assert c.post("/api/reset", json={"email": "a@b.in", "recovery": owner.recovery, "password": "a new password"}).status_code == 200
+    assert not state(c)["account"]["two_step"]
+    assert totp.code_at("GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ", 1) == "287082"  # RFC 6238
+
+
+def test_signed_in_devices(owner, svc):
+    svc.pusher.send = lambda e: None
+    phone = door(svc, **{"user-agent": "Mozilla/5.0 (Linux; Android 16; RMX) AppleWebKit Chrome/130 Mobile Safari/537"})
+    phone.post("/api/login", json={"email": "a@b.in", "password": "long enough"})
+    assert len(state(phone)["sites"]) == 1  # a new device shows everything at once
+    phone.post("/api/push", json={"endpoint": "https://fcm.googleapis.com/fcm/send/abc"})
+    other = next(s for s in owner.get("/api/sessions").json()["sessions"] if not s["this"])
+    assert other["device"] == "Chrome on Android"
+    assert owner.delete(f"/api/sessions/{other['id']}").status_code == 200
+    assert phone.get("/api/state").status_code == 401 and state(owner)["push_devices"] == 0
+    phone.post("/api/login", json={"email": "a@b.in", "password": "long enough"})
+    owner.post("/api/sessions/end-others")
+    assert phone.get("/api/state").status_code == 401 and len(owner.get("/api/sessions").json()["sessions"]) == 1
+
+
+def test_every_address_refuses_another_customer(owner, svc):
+    """Walks all routes of the app, so a route added later is covered without anyone remembering to."""
+    phone = link(owner)
+    beat(phone, "c1")
+    phone.post("/v1/camera-photo?camera=c1", content=JPEG)
+    alert, person = detect(phone)["id"], contact(owner)
+    s = state(owner)["sites"][0]
+    session = owner.get("/api/sessions").json()["sessions"][0]["id"]
+    ids = {"site": owner.site, "device": s["devices"][0]["id"], "camera": s["cameras"][0]["id"], "contact": person, "alert": alert, "session": session, "invite": "0" * 16, "n": "0"}
+    bodies = {
+        "answer": {"answer": "false"}, "edit_site": {"name": "Taken"}, "edit_camera": {"active": False}, "link_code": {"replaces": ids["device"]},
+        "add_contact": {"name": "T", "phone": "9876543210", "channels": ["sms"]}, "edit_contact": {"name": "T", "phone": "9876543210", "channels": ["sms"]},
+    }
+    b = door(svc)
+    b.post("/api/signup", json={"email": "b@b.in", "password": "long enough", "name": "B"})
+    b_site = b.post("/api/sites", json={"name": "B"}).json()["id"]
+    nobody = door(svc)
+    before = (state(owner)["sites"], state(owner)["alerts"])
+    open_to_all = {"/api/config", "/api/signup", "/api/login", "/api/reset", "/api/invited"}
+    tried = 0
+    for route in all_routes(owner.app):
+        if not route.path.startswith("/api/"):
+            continue
+        for method in route.methods - {"HEAD"}:
+            if route.path not in open_to_all:
+                r = nobody.request(method, route.path.format(**ids), json=bodies.get(route.name, {}))
+                assert r.status_code == 401, (method, route.path, r.status_code)
+            if "{" not in route.path:
+                continue
+            for site in {owner.site, b_site}:  # also through B's own site
+                if site == b_site and not ("{site}" in route.path and route.path.count("{") > 1):
+                    continue
+                r = b.request(method, route.path.format(**{**ids, "site": site}), json=bodies.get(route.name, {}))
+                assert r.status_code == 404, (method, route.path, r.status_code)
+                tried += 1
+    assert tried >= 18
+    assert b.post(f"/api/sites/{b_site}/link-code", json={"replaces": ids["device"]}).status_code == 404
+    assert (state(owner)["sites"], state(owner)["alerts"]) == before
+    assert state(b)["alerts"] == [] and len(b.get("/api/sessions").json()["sessions"]) == 1
+    # B's phone reports under A's camera id: it stays in B's account
+    code = b.post(f"/api/sites/{b_site}/link-code").json()["code"]
+    theirs = TestClient(owner.app)
+    theirs.headers["Authorization"] = "Bearer " + theirs.post("/v1/link", json={"code": code}).json()["key"]
+    detect(theirs, camera=ids["camera"], uid="crossing-over")
+    assert (state(owner)["sites"], state(owner)["alerts"]) == before and len(state(b)["alerts"]) == 1
+    # A phone key with another phone's id in front
+    key = theirs.headers["Authorization"].split(".")[1]
+    theirs.headers["Authorization"] = f"Bearer {ids['device']}.{key}"
+    assert theirs.post("/v1/heartbeat", json={}).status_code == 401
+    # B's session cookie with A's account id in front
+    token = b.cookies["watchdog"]
+    forged = door(svc)
+    forged.cookies.set("watchdog", owner.cookies["watchdog"].split(".")[0] + "." + token.split(".", 1)[1])
+    assert forged.get("/api/state").status_code == 401
+
+
+def all_routes(app):
+    from fastapi.routing import APIRoute
+
+    found = [r for r in app.routes if isinstance(r, APIRoute)]
+    assert len(found) > 40
+    return found
+
+
+def test_replace_a_phone_keeps_everything(owner, svc):
+    old = link(owner)
+    old.post("/v1/heartbeat", json={"cameras": [{"id": f"c{n}", "name": f"Camera c{n}", "channel": n} for n in (1, 2, 3)]})
+    old.post("/v1/camera-photo?camera=c1", content=JPEG)
+    s = state(owner)["sites"][0]
+    base = f"/api/sites/{owner.site}"
+    owner.patch(f"{base}/cameras/{s['cameras'][0]['id']}", json={"label": "Gate", "people": False, "start": 60, "end": 120})
+    owner.patch(f"{base}/cameras/{s['cameras'][1]['id']}", json={"active": False})
+    old_id = s["devices"][0]["id"]
+    code = owner.post(base + "/link-code", json={"replaces": old_id}).json()["code"]
+    new = TestClient(owner.app)
+    r = new.post("/v1/link", json={"code": code, "device_name": "new phone"}).json()
+    assert r["replaces"]["name"] == "realme" and {"id": "c1", "name": "Camera c1", "channel": 1} in r["replaces"]["cameras"]
+    new.headers["Authorization"] = "Bearer " + r["key"]
+    # Not working yet: the old phone goes on
+    new.post("/v1/heartbeat", json={"cameras": [{"id": "n1", "name": "Camera c1", "online": False}]})
+    assert beat(old, "c1", "c2", "c3")["muted"] == ["c2"]
+    assert len(state(owner)["sites"][0]["cameras"]) == 3
+    # It works: one id is the same, one only the name, and the third camera is not found
+    r = new.post("/v1/heartbeat", json={"cameras": [{"id": "c1", "name": "Front"}, {"id": "n2", "name": "Camera c2"}]}).json()
+    assert r["muted"] == ["n2"]
+    r = old.post("/v1/heartbeat", json={})
+    assert r.status_code == 401 and r.json()["reason"] == "replaced"
+    assert "reason" not in TestClient(owner.app, headers={"Authorization": old.headers["Authorization"] + "x"}).post("/v1/heartbeat", json={}).json()
+    s = state(owner)["sites"][0]
+    assert [d["name"] for d in s["devices"]] == ["new phone"]
+    gate = next(c for c in s["cameras"] if c["label"] == "Gate")
+    assert (gate["people"], gate["start"], gate["end"], gate["lost"]) == (False, 60, 120, False)
+    assert owner.get(f"{base}/cameras/{gate['id']}/photo").content == JPEG
+    assert {c["label"]: (c["active"], c["lost"]) for c in s["cameras"]} == {"Gate": (True, False), "Camera c2": (False, False), "Camera c3": (True, True)}
+    assert "taken over from realme" in state(owner)["alerts"][0]["text"]
+    # Found later: it is the same camera again
+    beat(new, "c1", "n2", "c3")
+    assert not any(c["lost"] for c in state(owner)["sites"][0]["cameras"])
+
+
+def test_stolen_phone_then_a_new_one(owner):
+    beat(link(owner), "c1")
+    s = state(owner)["sites"][0]
+    base = f"/api/sites/{owner.site}"
+    owner.patch(f"{base}/cameras/{s['cameras'][0]['id']}", json={"label": "Gate"})
+    owner.delete(f"{base}/devices/{s['devices'][0]['id']}")
+    beat(link(owner), "c1")
+    assert [(c["label"], c["lost"]) for c in state(owner)["sites"][0]["cameras"]] == [("Gate", False)]
 
 
 def test_phone_links_and_reports(owner, svc):
@@ -171,7 +362,8 @@ def test_phone_links_and_reports(owner, svc):
     assert [c["name"] for c in state(owner)["sites"][0]["cameras"]] == ["Camera c2"]
     owner.delete(f"/api/sites/{owner.site}/devices/{s['devices'][0]['id']}")
     assert phone.post("/v1/heartbeat", json={}).status_code == 401
-    assert state(owner)["sites"][0]["cameras"] == []
+    assert [c["lost"] for c in state(owner)["sites"][0]["cameras"]] == [True]  # settings wait for the next phone
+    assert state(owner)["usage"]["cameras"] == 0
 
 
 def test_old_format_marks_the_named_camera_offline(owner):

@@ -11,7 +11,7 @@ const msg = (name, channel, status = 'test', round = 1, step = 1) => ({ name, ch
 const alert = (n, ago, more) => ({ id: 'alert-' + String(n).padStart(24, '0'), kind: 'alert', type: 'detection', ts: T0 - ago, received: T0 - ago, site, site_name: 'Teak Grove Resort', timezone: tz, camera: '', species: '', text: '', confidence: .8, photos: 0, repeats: 0, test: false, late: false, status: 'confirmed', messages: [], push: 2, closed_by: 'Asha', closed_at: T0 - ago + 40, ...more })
 const all = (a, b) => ['call', 'whatsapp', 'sms'].flatMap(c => [msg(a, c), ...(b ? [msg(b, c, 'cancelled', 1, 2)] : [])])
 const S = {
-  account: { name: 'Asha Demo', email: 'asha@example.com', plan: 'intermediate', trial: true }, usage: { alerts: 12, cameras: 3 }, push_devices: 2,
+  account: { name: 'Asha Demo', email: 'asha@example.com', plan: 'intermediate', trial: true, two_step: false, staff: false }, needs_setup: false, usage: { alerts: 12, cameras: 3 }, push_devices: 2,
   sites: [{ id: site, name: 'Teak Grove Resort', timezone: tz, paused_until: 0,
     contacts: [{ id: 'a', name: 'Asha', phone: '+91 55500 10001', email: '', step: 1, channels: ['call', 'whatsapp', 'sms'] }, { id: 'b', name: 'Night guard', phone: '+91 55500 10002', email: '', step: 1, channels: ['call'] }, { id: 'c', name: 'Manager', phone: '+91 55500 10003', email: '', step: 2, channels: ['call', 'whatsapp'] }],
     devices: [{ id: 'd', name: 'Reception phone', version: '0.1', last_seen: T0 - 540, battery: 96, charging: true, temp_c: 34, online: true }],
@@ -27,12 +27,12 @@ const S = {
     alert(8, 260000, { species: 'leopard', camera: 'Test camera', test: true, confidence: null, messages: all('Asha') })],
 }
 const PICS = { c1: 'fence', c2: 'pond', c3: 'trail' }
-let next = 100
+let next = 100, sessions = [{ id: 'a', device: 'Chrome on Android', since: T0 - 400000, seen: T0, this: true }, { id: 'b', device: 'Edge on Windows', since: T0 - 900000, seen: T0 - 90000, this: false }]
 const need = (ok, text) => { if (!ok) throw Object.assign(new Error(text), { status: 422 }) }
 const active = () => S.sites.flatMap(s => s.cameras).filter(c => c.active).length
 const limit = () => plans.find(p => p.id === S.account.plan)
 const routes = [
-  ['GET', /^\/config$/, () => ({ product: 'WatchDog', plans, invite: false, pauses: [30, 120, 480], payments: 'test', live: { call: false, whatsapp: false, sms: false, email: false }, push_key: '', app_first: 60, confirm: 90, retention: 30, site_app_url: '' })],
+  ['GET', /^\/config$/, () => ({ product: 'WatchDog', plans, invite: false, setup: false, pauses: [30, 120, 480], payments: 'test', live: { call: false, whatsapp: false, sms: false, email: false }, push_key: '', app_first: 60, confirm: 90, retention: 30, site_app_url: '' })],
   ['GET', /^\/state$/, () => ({ ...S, now: now(), usage: { ...S.usage, cameras: active() } })],
   ['GET', /^\/alerts\?/, () => ({ alerts: [] })],
   ['GET', /^\/alerts\/(.+)$/, (_, id) => S.alerts.find(a => a.id === id)],
@@ -42,7 +42,7 @@ const routes = [
   ['POST', /^\/sites$/, b => { const id = 's' + next++; S.sites.push({ id, name: b.name, timezone: tz, paused_until: 0, contacts: [], devices: [], cameras: [] }); return { id } }],
   ['PATCH', /^\/sites\/(\w+)$/, (b, s) => { if (b.name) s.name = b.name; if ('pause' in b) s.paused_until = b.pause ? now() + b.pause * 60 : 0 }],
   ['DELETE', /^\/sites\/(\w+)$/, (_, s) => { S.sites = S.sites.filter(x => x !== s) }],
-  ['POST', /^\/sites\/(\w+)\/link-code$/, (_, s) => { setTimeout(() => { s.devices.push({ id: 'd' + next, name: 'Spare phone', version: '0.1', last_seen: now(), battery: 82, charging: true, online: true }); s.cameras.push(cam('c' + next, 'Camera ' + next, { photo_at: 0, active: active() < limit().cameras })); next++ }, 6000); return { code: '48210375', seconds: 900, qr: img.icon } }],
+  ['POST', /^\/sites\/(\w+)\/link-code$/, (b, s) => { setTimeout(() => { if (b?.replaces) { const o = s.devices.find(d => d.id === b.replaces); o.name = 'New phone'; o.id = 'd' + next++; return } s.devices.push({ id: 'd' + next, name: 'Spare phone', version: '0.1', last_seen: now(), battery: 82, charging: true, online: true }); s.cameras.push(cam('c' + next, 'Camera ' + next, { photo_at: 0, active: active() < limit().cameras })); next++ }, 6000); return { code: '48210375', seconds: 900, qr: img.icon } }],
   ['POST', /^\/sites\/(\w+)\/test-alert$/, (_, s) => { need(s.contacts.length || S.push_devices, 'Add a person to alert first, or switch on alarms on this phone.'); S.alerts.unshift(alert(next++, 0, { site: s.id, site_name: s.name, ts: now(), received: now(), species: 'leopard', camera: 'Test camera', test: true, status: 'open', closed_by: '', confidence: null, messages: s.contacts.filter(c => c.step === s.contacts[0].step).flatMap(c => c.channels.map(x => msg(c.name, x))) })) }],
   ['DELETE', /^\/sites\/(\w+)\/devices\/(\w+)$/, (_, s, id) => { s.devices = s.devices.filter(d => d.id !== id); s.cameras = [] }],
   ['PATCH', /^\/sites\/(\w+)\/cameras\/(\w+)$/, (b, s, id) => { const c = s.cameras.find(x => x.id === id); need(!b.active || active() < limit().cameras, `Your ${limit().name} plan covers ${limit().cameras} active cameras. Switch another one off, or choose a bigger plan.`); need((b.animals ?? c.animals) || (b.people ?? c.people), 'Choose animals, people or both. To stop all alerts, switch the camera off.'); Object.assign(c, b, { muted: 0 }) }],
@@ -50,6 +50,12 @@ const routes = [
   ['POST', /^\/sites\/(\w+)\/contacts$/, (b, s) => person(s, b, 'p' + next++)],
   ['PUT', /^\/sites\/(\w+)\/contacts\/(\w+)$/, (b, s, id) => person(s, b, id)],
   ['DELETE', /^\/sites\/(\w+)\/contacts\/(\w+)$/, (_, s, id) => { s.contacts = s.contacts.filter(c => c.id !== id) }],
+  ['GET', /^\/sessions$/, () => ({ sessions })],
+  ['POST', /^\/sessions\/end-others$/, () => { sessions = sessions.filter(x => x.this) }],
+  ['DELETE', /^\/sessions\/(\w+)$/, (_, id) => { sessions = sessions.filter(x => x.id !== id) }],
+  ['POST', /^\/two-step\/start$/, () => ({ secret: 'SAMPLEKEYONLYFORDEMO', qr: img.icon })],
+  ['POST', /^\/two-step\/on$/, () => { S.account.two_step = true }],
+  ['POST', /^\/two-step\/off$/, () => { S.account.two_step = false }],
   ['POST', /^\/password$|^\/push/, () => {}],
 ]
 function person(s, b, id) {

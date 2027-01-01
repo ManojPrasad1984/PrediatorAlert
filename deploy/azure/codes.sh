@@ -30,8 +30,16 @@ if [ -n "$CUSTOMER" ]; then
 fi
 [ "${#ENVS[@]}" -gt 0 ] || { echo "Nothing to change."; exit 0; }
 
+API="https://management.azure.com$(az containerapp show "${G[@]}" --query id -o tsv)?api-version=2025-01-01"
+sleeps() { az rest --method get --url "$API" --query properties.template.scale.cooldownPeriod -o tsv 2>/dev/null || true; }
+BEFORE="$(sleeps)"
 az containerapp secret set "${G[@]}" --secrets "${SECRETS[@]}" -o none
 az containerapp update "${G[@]}" --set-env-vars "${ENVS[@]}" --revision-suffix "r$(date +%m%d%H%M%S)" -o none
+# Older command line versions forget how soon the app sleeps, which would use up the free hours.
+if [ "$BEFORE" = 60 ] && [ "$(sleeps)" != 60 ]; then
+  az rest --method patch --url "$API" -o none --body "{\"properties\":{\"template\":{\"revisionSuffix\":\"s$(date +%m%d%H%M%S)\",\"scale\":{\"minReplicas\":0,\"maxReplicas\":1,\"cooldownPeriod\":60}}}}"
+  sleep 20
+fi
 URL="https://$(az containerapp show "${G[@]}" --query properties.configuration.ingress.fqdn -o tsv)"
 echo
 echo "Done. Codes are on (true = connected):"

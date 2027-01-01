@@ -24,7 +24,7 @@ from zoneinfo import ZoneInfo
 
 from ownerapp import totp
 from ownerapp.channels import CHANNELS, Channel, Outgoing, build_channels
-from ownerapp.codes import Codes, Problem, build_senders, digest, recovery_hash
+from ownerapp.codes import Authenticator, Codes, Problem, build_senders, digest, recovery_hash
 from ownerapp.push import Gone, Pusher, allowed
 from ownerapp.settings import Settings
 from ownerapp.store import Exists, Store, build_store
@@ -111,6 +111,7 @@ class Service:
         self._link_secret = system["links"].encode()
         self.pusher = Pusher(system["vapid"], cfg.public_url)
         self.codes = Codes(cfg, self.store, build_senders(cfg, self.channels), self._link_secret, self.pool)
+        self.codes.senders["app"] = Authenticator(self._totp_right)
         for d in self.store.list("due", "due"):
             self._due[(d["account"], d["id"])] = 0.0
 
@@ -260,8 +261,9 @@ class Service:
         account = found and self.store.get(acct(found["account"]), "account")
         return (found["account"], account) if account else None
 
-    def _new_session(self, account_id: str, device: str = "", proved: bool = False, trust: str = "") -> tuple[str, str]:
-        """(session token, device token). `proved`: the codes were right just now, so this device is known from here on."""
+    def _new_session(self, account_id: str, device: str = "", proved: bool = False, trust: str = "", recent: bool = False) -> tuple[str, str]:
+        """(session token, device token). `proved`: the codes were right just now, so this device is known from here on.
+        `recent`: everything that can be asked was given just now, without codes by email or mobile."""
         sid, secret, now, known = secrets.token_hex(8), secrets.token_urlsafe(32), time.time(), ""
         if proved:
             trust, key = secrets.token_hex(8), secrets.token_urlsafe(32)
@@ -269,7 +271,7 @@ class Service:
             known = f"{account_id}.{trust}.{key}"
         self.store.put(
             acct(account_id),
-            {"id": f"session-{sid}", "kind": "session", "ts": now, "seen": now, "device": device, "hash": digest(secret), "trust": trust, "proved": now if proved else 0},
+            {"id": f"session-{sid}", "kind": "session", "ts": now, "seen": now, "device": device, "hash": digest(secret), "trust": trust, "proved": now if proved or recent else 0},
             SESSION_SECONDS,
         )
         return f"{account_id}.{sid}.{secret}", known
@@ -337,7 +339,7 @@ class Service:
             self._pass_login(account_id, account, "", ask=True)  # sends the codes and raises, unless in test mode
         if passed:
             self._tell(account["email"], "new device signed in", f"Your account was opened on a new device: {device or 'unknown device'}.")
-        return self._new_session(account_id, device, bool(passed), trust)
+        return self._new_session(account_id, device, bool(passed), trust, recent=bool(account.get("totp")) and not any(self.codes.live().values()))
 
     def _pass_login(self, account_id: str, account: dict, ticket: str, ask: bool = False) -> bool:
         if not ask:
@@ -352,7 +354,18 @@ class Service:
             raise NotFound
         if time.time() - session.get("proved", 0) > FRESH_SECONDS:
             account = self._account(account_id)
-            self.codes.require("session", f"{account_id}:{sid}", "", self._addresses(account), recovery=account["recovery"])
+            to = self._addresses(account)
+            if account.get("totp") and not (to["phone"] and self.codes.live()["phone"]):
+                to["app"] = account_id
+            self.codes.require("session", f"{account_id}:{sid}", "", to, recovery=account["recovery"])
+
+    def _totp_right(self, account_id: str, code: str) -> bool:
+        with self._locks[account_id]:
+            account = self._account(account_id)
+            step = account.get("totp") and totp.match(account["totp"], code, account["totp_step"])
+            if step:
+                self.store.put(acct(account_id), {**account, "totp_step": step})
+            return bool(step)
 
     def verify(self, ticket: str, given: dict[str, str]) -> dict:
         """Checks typed codes. A used recovery code is replaced, and the new one is in the answer."""

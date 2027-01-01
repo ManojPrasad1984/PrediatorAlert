@@ -156,6 +156,21 @@ class TwilioVerify:
         return r.get("status") == "approved"
 
 
+class Authenticator:
+    """The owner's authenticator app: free, and nothing is sent. Used where no mobile code can be asked for."""
+
+    own = False
+
+    def __init__(self, check):
+        self._check = check
+
+    def send(self, to: str, code: str) -> str:
+        return "-"
+
+    def check(self, ref: str, to: str, code: str) -> bool:
+        return self._check(to, code)
+
+
 def build_senders(cfg: Settings, channels: dict[str, Channel]) -> dict[str, Sender | None]:
     """Another provider needs only a class with send() and check(), and a line here."""
     email = OwnCode(channels["email"], "email", cfg.product_name) if channels["email"].live else None
@@ -175,10 +190,12 @@ def mask(kind: str, to: str) -> str:
     if kind == "email":
         name, _, host = to.partition("@")
         return f"{name[:1]}•••@{host}"
+    if kind == "app":
+        return ""
     return f"•••• {to[-4:]}"
 
 
-WHERE = {"email": "email", "phone": "mobile"}
+WHERE = {"email": "email", "phone": "mobile", "app": "authenticator app"}
 
 
 class Codes:
@@ -188,14 +205,14 @@ class Codes:
         self.lock = threading.RLock()
 
     def live(self) -> dict[str, bool]:
-        return {k: bool(s) for k, s in self.senders.items()}
+        return {k: bool(self.senders[k]) for k in ("email", "phone")}
 
     def require(self, purpose: str, subject: str, ticket: str, to: dict[str, str], *, recovery: str = "", proved: bool = True, two_of: bool = False, real: bool = True) -> bool:
         """True: the codes were right. False: nothing can be asked (test mode). Otherwise it sends codes and raises.
 
         `recovery` is the hash of the account's recovery code, which may stand in for one code that can't be received.
         `two_of`: two of the three are enough, whichever they are, and the answer tells nothing about the account."""
-        ask = {k: v for k, v in to.items() if self.senders[k] and (v or not real)}
+        ask = {k: v for k, v in to.items() if self.senders.get(k) and (v or not real)}
         if not ask:
             return False
         if ticket and self._take(ticket, purpose, subject):
@@ -209,7 +226,7 @@ class Codes:
         if two_of:  # in the background, so that the time it takes tells nothing either
             self.pool.submit(self._send, doc)
             failed = {}
-            shown = dict.fromkeys((k for k, s in self.senders.items() if s), "")
+            shown = dict.fromkeys((k for k, on in self.live().items() if on), "")
         else:
             failed = self._send(doc)
             shown = {k: mask(k, v) for k, v in ask.items()}
@@ -230,6 +247,8 @@ class Codes:
         """Empty, or why not. Keeps a stranger from flooding an owner, and from spending our money."""
         now = time.time()
         with self.lock:
+            if kind == "app":
+                return ""
             # Requests without a password have their own count, so they can't use up the owner's.
             doc_id = f"sent-{digest(f'{kind}:{to}:{proved}')}"
             doc = self.store.get("code", doc_id) or {"id": doc_id, "times": []}
@@ -317,7 +336,7 @@ class Codes:
             ok.add(kind) if good else wrong.append(f"the code from your {WHERE[kind]}")
         # A kind that this account doesn't have is simply never right.
         if doc["two_of"]:
-            wrong += [f"the code from your {WHERE[k]}" for k in self.senders if k not in doc["to"] and self.senders[k] and given.get(k, "").strip()]
+            wrong += [f"the code from your {WHERE[k]}" for k, on in self.live().items() if on and k not in doc["to"] and given.get(k, "").strip()]
         rescue = False
         if given.get("recovery", "").strip():
             rescue = bool(doc["recovery"]) and hmac.compare_digest(doc["recovery"], recovery_hash(given["recovery"]))

@@ -271,7 +271,7 @@ def live(svc):
 def go_live(svc):
     mail, sms = LiveMail(), FakeSms()
     svc.channels["email"] = mail
-    svc.codes.senders = {"email": OwnCode(mail, "email", "WatchDog"), "phone": sms}
+    svc.codes.senders |= {"email": OwnCode(mail, "email", "WatchDog"), "phone": sms}
     svc.codes.pool = svc.pool
     return mail, sms
 
@@ -482,6 +482,27 @@ def test_authenticator_and_codes_together(svc, live):
     full = {**ME, "code": totp.code_at(key, step)}
     _, ticket = prove(new, new.post("/api/login", json=full), email=mail.code(), phone=sms.sent[-1][1])
     assert new.post("/api/login", json=full, headers=ticket).status_code == 200
+
+
+@pytest.mark.parametrize("mail_on", [True, False])
+def test_free_setup_email_and_authenticator(owner, svc, mail_on):
+    """No mobile sender: the authenticator app takes its place for the security steps."""
+    key = owner.post("/api/two-step/start").json()["secret"]
+    step = int(time.time()) // 30
+    owner.post("/api/two-step/on", json={"code": totp.code_at(key, step - 1)})
+    if mail_on:
+        mail, _ = go_live(svc)
+        svc.codes.senders["phone"] = None
+    r = owner.post("/api/two-step/off", json={"password": "long enough"})
+    assert list(r.json()["to"]) == (["email", "app"] if mail_on else ["app"])
+    typed = {"email": mail.code()} if mail_on else {}
+    if mail_on:
+        assert prove(owner, r, **typed)[0].status_code == 422
+    assert prove(owner, r, app="000000", **typed)[0].status_code == 422
+    assert prove(owner, r, app=totp.code_at(key, step), **typed)[0].status_code == 200
+    assert owner.post("/api/two-step/off", json={"password": "long enough"}).status_code == 200
+    if not mail_on:  # nothing left to ask
+        assert owner.post(f"/api/sites/{owner.site}/link-code").status_code == 200
 
 
 def test_mobile_code_providers(monkeypatch):

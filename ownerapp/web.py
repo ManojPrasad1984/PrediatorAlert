@@ -82,6 +82,7 @@ class Ticket(BaseModel):
 class Typed(Ticket):
     email: Annotated[str, Field(max_length=12)] = ""
     phone: Annotated[str, Field(max_length=12)] = ""
+    app: Annotated[str, Field(max_length=12)] = ""
     recovery: Annotated[str, Field(max_length=40)] = ""
 
 
@@ -344,7 +345,7 @@ def create_app(cfg: Settings | None = None, service: Service | None = None, work
     def verify(request: Request, b: Typed) -> dict:
         """The ticket is the key here: only who was asked for the codes has it."""
         limit.check("verify", who(request), 40, 600)
-        return {"ok": True, **svc.verify(b.ticket, {"email": b.email, "phone": b.phone, "recovery": b.recovery})}
+        return {"ok": True, **svc.verify(b.ticket, {"email": b.email, "phone": b.phone, "app": b.app, "recovery": b.recovery})}
 
     @app.post("/api/verify/again")
     def verify_again(request: Request, b: Ticket) -> dict:

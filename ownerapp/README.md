@@ -22,6 +22,7 @@ python -m ownerapp            # http://localhost:8080, data in data/ownerapp.db
   password, email, mobile or authenticator, linking, replacing or unlinking a site phone, and deleting a site or the account.
   Not for daily use and not for answering alerts. Codes given once count for ten minutes on that device. A recovery code can
   stand in for one of the two, and is then replaced. A kind without a sender is in test mode and is not asked for.
+  Without mobile codes, the free authenticator app takes their place once the owner has switched it on.
   `deploy/azure/codes.sh` sets the senders up. Mobile senders (`WATCHDOG_PHONE_CODES`): `messagecentral` (says it needs no
   DLT registration of ours), `twilio-verify`, or `call`, `sms`, `whatsapp` for our own text, which for SMS in India needs
   a registered business, DLT and an approved template. All customers together: `WATCHDOG_PHONE_CODES_PER_DAY`.

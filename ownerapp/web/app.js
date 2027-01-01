@@ -222,7 +222,7 @@ const PAGES = {
         ${line(S.account.name, 'Shown when you answer an alert.', b('rename-me', 'Change name'), b('password', 'Change password'))}
         ${line('Email', `${S.account.email}. ${proof('email')}`, C.codes.email && !S.account.email_ok ? b('confirm-email', 'Confirm') : '', b('change-email', 'Change'))}
         ${line('Mobile number', `${S.account.phone || 'None yet'}. ${proof('phone')}`, b('change-phone', S.account.phone ? C.codes.phone && !S.account.phone_ok ? 'Confirm or change' : 'Change' : 'Add'))}
-        ${line('Second sign-in step', S.account.two_step ? 'On. Signing in also needs a code from your authenticator app.' : 'Off. Switch it on, so that a stolen password is not enough.', b(S.account.two_step ? 'two-off' : 'two-on', S.account.two_step ? 'Switch off' : 'Switch on'))}
+        ${line('Second sign-in step', S.account.two_step ? 'On. Signing in and security steps also need a code from your free authenticator app.' : 'Off. Switch it on, so that a stolen password is not enough. It is free and sends no messages.', b(S.account.two_step ? 'two-off' : 'two-on', S.account.two_step ? 'Switch off' : 'Switch on'))}
         ${line('Signed-in devices', 'New laptop or mobile? Sign in there, and sign out the old one here.', b('devices', 'See devices'))}
         ${line('Sign out', 'This phone stops ringing until you sign in again.', b('logout', 'Sign out'))}
         ${line('Delete account', 'Removes everything we store about you, at once.', b('delete-me', 'Delete'))}</section></div>`
@@ -257,23 +257,23 @@ function ask(title, fields, button, send, opts = {}) {
 }
 const val = s => flat(s) // for use inside attribute strings
 
-const KIND = { email: 'email', phone: 'mobile' }
+const KIND = { email: 'email', phone: 'mobile', app: 'authenticator app' }
 /** The dialog for the codes. Resolves when they were right, rejects when it is closed. */
 function prove(e) {
   return new Promise((resolve, reject) => {
-    const d = $('#verify'), kinds = Object.keys(e.to), both = kinds.length > 1
+    const d = $('#verify'), kinds = Object.keys(e.to), both = kinds.length > 1, sent = kinds.filter(k => k !== 'app')
     let passed = false, wait = 60, timer
     const where = k => e.to[k] ? `${KIND[k]} ${e.to[k]}` : KIND[k]
     const problem = failed => kinds.map(k => failed[k] && h`<p class="note fire small" data-failed="${k}"><b>Code to your ${KIND[k]}:</b> ${failed[k]}</p>`)
     d.innerHTML = h`<div class="sheet"><header><h2 id="verify-title">${e.two_of ? 'Type two codes' : both ? 'Type both codes' : 'Type the code'}</h2><button class="x" data-do="verify-close" aria-label="Close">${icon('x')}</button></header>
-      <p>${e.two_of ? 'If this account exists, we have sent a code to its ' + kinds.map(k => KIND[k]).join(' and its ') + '. Fill in any two of these.' : `We sent a code to your ${kinds.map(where).join(' and your ')}.`} This keeps your account yours.</p>
+      <p>${e.two_of ? 'If this account exists, we have sent a code to its ' + kinds.map(k => KIND[k]).join(' and its ') + '. Fill in any two of these.' : sent.length ? `We sent a code to your ${sent.map(where).join(' and your ')}.${e.to.app != null ? ' Your authenticator app shows the other.' : ''}` : 'Your authenticator app shows it.'} This keeps your account yours.</p>
       ${e.sample ? h`<p class="note small">${e.sample}</p>` : ''}<div id="v-failed">${problem(e.failed)}</div>
       <form data-form="verify">${kinds.map(k => h`<label class="f" for="v-${k}">Code from your ${KIND[k]}<input class="digits" id="v-${k}" name="${k}" inputmode="numeric" autocomplete="${k === 'phone' ? 'one-time-code' : 'off'}" maxlength="8" placeholder="000000"></label>`)}
       ${e.recovery ? h`<label class="f" for="v-recovery" id="v-rescue" ${e.two_of ? '' : raw('hidden')}>Recovery code<small>You saved it when you opened the account.${e.two_of ? '' : ' Leave the code you can’t get empty.'}</small><input id="v-recovery" name="recovery" maxlength="30" autocomplete="off" autocapitalize="characters" placeholder="ABCD-EFGH-JKLM-NPQR"></label>` : ''}
       <p class="err" role="alert"></p><button class="btn wide">Continue</button></form>
-      <div class="row" style="gap:0 22px"><button class="link" data-do="verify-again" disabled>Send again</button>${e.recovery && !e.two_of ? h`<button class="link" data-do="verify-rescue">${both ? 'Lost this mobile or email?' : 'No access to it?'}</button>` : ''}</div></div>`
+      <div class="row" style="gap:0 22px">${sent.length ? h`<button class="link" data-do="verify-again" disabled>Send again</button>` : ''}${e.recovery && !e.two_of ? h`<button class="link" data-do="verify-rescue">${both ? 'Can’t get one of them?' : 'No access to it?'}</button>` : ''}</div></div>`
     const again = $('[data-do=verify-again]', d)
-    const count = () => { again.textContent = wait > 0 ? `Send again in ${wait} s` : 'Send again'; again.disabled = wait > 0; wait-- }
+    const count = () => { if (!again) return; again.textContent = wait > 0 ? `Send again in ${wait} s` : 'Send again'; again.disabled = wait > 0; wait-- }
     count(); timer = setInterval(count, 1000)
     const done = list => (list || []).forEach(k => { const i = $('#v-' + k, d); if (i) { i.readOnly = true; i.value = ''; i.placeholder = 'Right' } })
     ACTIONS['verify-close'] = () => d.close()
@@ -281,7 +281,7 @@ function prove(e) {
     ACTIONS['verify-again'] = async () => { const x = await post('/verify/again', { ticket: e.ticket }); $('#v-failed').innerHTML = h`${problem(x.failed)}`; wait = 60; if (!Object.keys(x.failed).length) toast('New codes are on their way.') }
     forms.verify = async v => {
       let x
-      try { x = await post('/verify', { ticket: e.ticket, email: v.email || '', phone: v.phone || '', recovery: v.recovery || '' }) } catch (err) { done(err.done); throw err }
+      try { x = await post('/verify', { ticket: e.ticket, email: v.email || '', phone: v.phone || '', app: v.app || '', recovery: v.recovery || '' }) } catch (err) { done(err.done); throw err }
       passed = true
       if (!x.recovery) return d.close()
       d.innerHTML = h`<div class="sheet"><h2 id="verify-title">Save your new recovery code</h2><p>The old one is used up. Take a screenshot or write this one down.</p><p class="recovery">${x.recovery}</p><p class="small soft">If you lost your mobile, now enter your new number under Settings, Mobile number.</p><button class="btn wide" data-do="verify-close">I have saved it</button></div>`

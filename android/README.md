@@ -36,6 +36,19 @@ It uses the same models at full precision and the same rules as `predatoralert/`
 * `WATCHDOG_RTSP_TEST`: `rtsp://...|file.h264` saves 60 pictures of a camera to the file.
 * `WATCHDOG_FIND_TEST`: `user|password` of a recorder on port 554 of this computer.
 
+* `WATCHDOG_MODELS` (folder with `scout.onnx`, `judge.onnx`) and `WATCHDOG_CLIP_TEST` (folders with one picture a
+  second and `zones.txt`, lines like `Diesel tank|STAY|30|.1,.2 .4,.2 .4,.6`) print the theft alerts of a real recording.
+
+## Theft rules (in `core/`, not yet used by the app)
+
+* `SecurityDetector`: YOLOX-Tiny (Apache 2.0) looks at every picture. Only if it suspects a person does RF-DETR Nano
+  (Apache 2.0) look again. RF-DETR Atto, Femto and Pico are NOT free to use this way.
+  Get `scout.onnx` from the YOLOX release 0.1.1rc0 (`yolox_tiny.onnx`) and `judge.onnx` with
+  `pip install rfdetr onnx` and `RFDETRNano().export()`. Neither belongs in this public repository.
+* `ZoneWatcher`: someone in a zone, someone staying at it, a parked vehicle that moves. Zones are corner points from
+  0 to 1, so they fit every picture size.
+* `ViewMonitor`: the camera was turned or moved, so its zones do not fit any more.
+
 ## Good to know
 
 * **Recorder password:** checked once before each connection. A refused password is never
@@ -53,7 +66,7 @@ It uses the same models at full precision and the same rules as `predatoralert/`
   often each camera is checked. "Start the 10-camera test" measures the worst case.
 * **After a phone restart** Android does not let an app use the phone's own camera until someone
   opens it. The app says so and tells the owner. CCTV cameras carry on by themselves.
-* **Limits:** no video clips (the recorder has them), no zones yet, no "camera was turned" check.
+* **Limits:** no video clips (the recorder has them), zones and the "camera was turned" check are not connected to the app yet.
 
 The photo in the self-test is by にほ, CC BY 2.0,
 https://www.flickr.com/photos/nihongi/6101890071

@@ -69,7 +69,6 @@ say "Regular check for silent site phones"
 if az containerapp job show -n "$JOB" "${G[@]}" -o none 2>/dev/null; then
   az containerapp job update -n "$JOB" "${G[@]}" --image "$IMAGE" --cron-expression "$CRON" -o none
 else
-  az containerapp job show -n "$JOB" "${G[@]}" -o none 2>/dev/null; then
   az containerapp job create -n "$JOB" "${G[@]}" --environment "$ENVIRONMENT" --image "$IMAGE" --trigger-type Schedule --cron-expression "$CRON" \
     --replica-timeout 240 --replica-retry-limit 1 --parallelism 1 --replica-completion-count 1 --cpu 0.25 --memory 0.5Gi \
     --env-vars "WATCHDOG_WAKE_URL=$URL" -o none

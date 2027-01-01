@@ -51,7 +51,11 @@ import app.watchdog.core.RuleWatcher
 import app.watchdog.core.SendState
 import app.watchdog.core.SiteSettings
 import app.watchdog.core.Uplink
+import app.watchdog.core.SecurityDetector
+import app.watchdog.core.ViewMonitor
 import app.watchdog.core.YoloModel
+import app.watchdog.core.ZoneAlert
+import app.watchdog.core.ZoneWatcher
 import app.watchdog.core.listChannels
 import app.watchdog.core.objects
 import app.watchdog.core.smallGrey
@@ -89,13 +93,10 @@ fun loadDetector(context: Context, animals: Boolean, people: Boolean): Detector 
     val env = OrtEnvironment.getEnvironment().apply { setTelemetry(false) }
     // Half the processor cores: about as fast as all of them, because phones mix fast and slow ones, and cooler.
     val threads = (Runtime.getRuntime().availableProcessors() / 2).coerceIn(2, 4)
-    fun model(file: String, classes: Map<String, String>) =
-        YoloModel(env, context.assets.open(file).use { it.readBytes() }, classes, threads)
+    fun file(name: String) = context.assets.open(name).use { it.readBytes() }
     return Detector(
-        buildList {
-            if (animals) add(model("watchdog-v0.onnx", mapOf("tiger" to "tiger", "leopard" to "leopard", "bear" to "sloth_bear")))
-            if (people) add(model("yolo11n.onnx", mapOf("person" to "person"))) // still better at people than our own model
-        },
+        if (animals) YoloModel(env, file("watchdog-v0.onnx"), mapOf("tiger" to "tiger", "leopard" to "leopard", "bear" to "sloth_bear"), threads) else null,
+        if (people) SecurityDetector(env, file("scout.onnx"), file("judge.onnx"), threads) else null,
     )
 }
 
@@ -247,7 +248,10 @@ class GuardService : LifecycleService() {
     private class PerCamera(setup: CameraSetup) {
         val rules = RuleWatcher(setup.setting.rules())
         val animals = setup.setting.animals
-        val people = setup.setting.people
+        val people = setup.setting.peopleAnywhere
+        val zones = ZoneWatcher(setup.setting.zones)
+        val view = ViewMonitor().takeIf { setup.setting.zones.isNotEmpty() }
+        var restUntil = 0.0
         val motion = MotionGate()
         val cover = CoverMonitor()
         val pace = Pace()
@@ -256,7 +260,7 @@ class GuardService : LifecycleService() {
 
     private fun detectLoop(s: Session) {
         try {
-            loadDetector(this, s.plan.cameras.any { it.setting.animals }, s.plan.cameras.any { it.setting.people }).use { detector ->
+            loadDetector(this, s.plan.cameras.any { it.setting.animals }, s.plan.cameras.any { it.setting.people || it.setting.zones.isNotEmpty() } || s.plan.loadTest).use { detector ->
                 val state = s.plan.cameras.associate { it.id to PerCamera(it) }
                 val loadTest = s.plan.loadTest
                 var statusAt = 0L
@@ -305,29 +309,41 @@ class GuardService : LifecycleService() {
         val camera = source.name
         val grey = smallGrey(frame.image)
         if (st.cover.update(grey, frame.time)) health("$camera may be covered, or the lights went out. Please check it.")
+        if (st.view?.update(grey, frame.time) == true) health("$camera was turned or moved. Its zones may not fit any more.")
         val worth = st.motion.shouldDetect(grey, frame.time) || loadTest
-        if (!worth || !st.rules.armed(frame.time)) return
+        if (!worth || frame.time < st.restUntil) return
+        val armed = st.rules.armed(frame.time)
+        val wanted = st.zones.wanted(frame.time)
+        val animals = armed && st.animals
+        val people = armed && st.people || ZoneWatcher.PERSON in wanted || loadTest
+        val vehicles = ZoneWatcher.VEHICLE in wanted || loadTest // in the test every camera gets the slow look every ten seconds
+        if (!animals && !people && !vehicles) return
         val t = SystemClock.elapsedRealtimeNanos()
-        val found = detector.detect(frame.image, st.animals, st.people)
+        val found = detector.detect(frame.image, source.id, frame.time, animals, people, vehicles)
         val ms = (SystemClock.elapsedRealtimeNanos() - t) / 1e6
         Status.detectMs = if (Status.detectMs == 0.0) ms else Status.detectMs * 0.9 + ms * 0.1
         stats.check(ms)
+        // The careful look at people takes long: leave time for the other cameras, and let the phone cool.
+        st.restUntil = frame.time + minOf(3.0, ms * 2 / 1000)
         if (found.isNotEmpty()) st.motion.targetSeen(frame.time)
         if (loadTest) return
-        for (alert in st.rules.update(camera, found, frame.time)) raise(source.id, alert, frame, st, alarmHere)
+        for (alert in st.rules.update(camera, found, frame.time)) raise(source.id, alert, null, frame, st, alarmHere)
+        for (z in st.zones.update(found, frame.image.width, frame.image.height, grey, frame.time, clear = st.view?.turned != true && !st.cover.covered)) {
+            raise(source.id, Alert(camera, z.detection.species, z.zone.name, z.detection.confidence, z.detection, z.time), z, frame, st, alarmHere)
+        }
         while (st.before.isNotEmpty() && frame.time - st.before.first().first > 4) st.before.removeFirst()
         if (st.before.isEmpty() || frame.time - st.before.last().first >= 1) st.before.addLast(frame.time to frame.image.toJpeg(960))
     }
 
-    private fun raise(cameraId: String, alert: Alert, frame: Frame, st: PerCamera, alarmHere: Boolean) {
+    private fun raise(cameraId: String, alert: Alert, zone: ZoneAlert?, frame: Frame, st: PerCamera, alarmHere: Boolean) {
         val photo = frame.image.toJpeg(1280, alert.detection)
         val id = System.currentTimeMillis()
-        if (settings.linked) uplink.queueAlert(cameraId, alert, listOf(photo) + st.before.map { it.second }.takeLast(2).reversed())
+        if (settings.linked) uplink.queueAlert(cameraId, alert, listOf(photo) + st.before.map { it.second }.takeLast(2).reversed(), zone = zone)
         synchronized(wake) { wake.notifyAll() } // send it now
         stats.alerts++
-        log.save(id, alert, photo)
+        val title = zone?.let { "${it.text}, ${alert.camera}" } ?: "${label(alert.species)} on ${alert.camera}"
+        log.save(id, alert, photo, zone?.text.orEmpty())
         Status.lastAlert = id
-        val title = "${label(alert.species)} on ${alert.camera}"
         tell(this, ID_ALERT, title, "${(alert.confidence * 100).toInt()}% sure. Check the camera before going outside.", photo)
         if (alarmHere) soundAlarm()
         Log.w(TAG, title)
@@ -656,7 +672,7 @@ class GuardService : LifecycleService() {
         val recorders = settings.recorders
         val memory = ActivityManager.MemoryInfo().also { getSystemService(ActivityManager::class.java).getMemoryInfo(it) }
         val body = JSONObject()
-            .put("rev", settings.rev).put("error", settings.error).put("watching", settings.on).put("load_test", settings.loadTest)
+            .put("can", JSONArray(listOf("zones"))).put("rev", settings.rev).put("error", settings.error).put("watching", settings.on).put("load_test", settings.loadTest)
             .put("cameras_total", all.count { it.on }).put("cameras", JSONArray(cameras))
             .put("cameras_offline", JSONArray(cameras.filter { it.getBoolean("on") && !it.getBoolean("online") }.map { it.getString("name") }))
             .put("recorders", JSONArray(recorders.map { JSONObject().put("id", it.id).put("state", it.state.ifEmpty { "checking" }).put("brand", it.brand?.name ?: "").put("channels", JSONArray(it.channels)) }))

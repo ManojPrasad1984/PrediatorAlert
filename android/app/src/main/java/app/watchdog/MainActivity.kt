@@ -312,6 +312,7 @@ class MainActivity : Activity() {
                 c?.preview?.let { picture.setImageBitmap(it) }
                 state.text = when {
                     !camera.on -> "Turned off by the owner"
+                    c == null && settings.recorders.any { it.id == camera.recorder && it.host.isEmpty() } -> "Waiting for the recorder login from the owner"
                     c == null -> "Not watching"
                     else -> c.state.label + if (live && c.checkSeconds > 0) ", checked every %.1f seconds".format(c.checkSeconds) else ""
                 }
@@ -385,7 +386,7 @@ class MainActivity : Activity() {
                         setImageBitmap(BitmapFactory.decodeFile(a.photo.path, BitmapFactory.Options().apply { inSampleSize = 2 }))
                     }
                     val time = DateFormat.getDateTimeInstance(DateFormat.MEDIUM, DateFormat.SHORT).format(Date((a.time * 1000).toLong()))
-                    list.addView(ui.card(ui.heading("${label(a.species)}, ${(a.confidence * 100).toInt()}% sure"), ui.note("${a.camera}, $time"), photo))
+                    list.addView(ui.card(ui.heading(a.text.ifEmpty { "${label(a.species)}, ${(a.confidence * 100).toInt()}% sure" }), ui.note("${a.camera}, $time"), photo))
                 }
             }
         })

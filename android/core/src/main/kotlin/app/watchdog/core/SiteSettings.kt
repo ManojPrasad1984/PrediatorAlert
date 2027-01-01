@@ -20,16 +20,40 @@ data class RecorderSetting(val id: String, val brand: RtspUrl.Brand?, val login:
 data class CameraSetting(
     val id: String, val recorder: String, val channel: Int, val name: String, val on: Boolean = true,
     val animals: Boolean = true, val people: Boolean = false, val start: Int = 0, val end: Int = 0, val seconds: Int = 0,
+    val zones: List<Zone> = emptyList(),
 ) {
+    /** Where a zone watches for people, only the zone tells about them. */
+    val peopleAnywhere get() = people && zones.none { it.watch != Watch.PARKED }
+
     fun rules() = buildList {
         if (animals) for (a in listOf("tiger", "leopard", "sloth_bear")) add(Rule(a, 0.45f, "", start, end))
-        if (people) add(Rule("person", 0.5f, "Person", start, end, seconds.toDouble()))
+        if (peopleAnywhere) add(Rule("person", 0.3f, "Person", start, end, seconds.toDouble()))
     }
 
     fun json(): JSONObject = JSONObject().put("id", id).put("recorder", recorder).put("channel", channel).put("name", name).put("on", on)
         .put("animals", animals).put("people", people).put("start", start).put("end", end).put("seconds", seconds)
+        .apply { if (zones.isNotEmpty()) put("zones", JSONArray(zones.map(::json))) }
+
+    private fun json(z: Zone) = JSONObject().put("id", z.id).put("name", z.name).put("watch", z.watch.name.lowercase())
+        .put("points", JSONArray(z.points.map { JSONArray(listOf(it.x.toDouble(), it.y.toDouble())) }))
+        .put("start", z.from).put("end", z.until).put("seconds", z.seconds.toInt())
 
     companion object {
+        const val MAX_ZONES = 8
+
+        private fun zone(o: JSONObject): Zone {
+            val points = o.optJSONArray("points")?.let { a ->
+                List(a.length()) { i -> a.getJSONArray(i).let { Point(it.getDouble(0).toFloat(), it.getDouble(1).toFloat()) } }
+            }.orEmpty()
+            require(points.isEmpty() || points.size in 3..12) { "A zone needs 3 to 12 corners" }
+            require(points.all { it.x in 0f..1f && it.y in 0f..1f }) { "A zone lies outside the picture" }
+            val watch = requireNotNull(Watch.entries.find { it.name.equals(o.optString("watch"), ignoreCase = true) }) { "This version does not know this kind of zone" }
+            val (start, end) = listOf("start", "end").map { k -> o.optInt(k).also { require(it in 0 until 1440) { "A time is not valid" } } }
+            return Zone(
+                id(o.getString("id")), o.optString("name").trim().take(60).ifEmpty { "the zone" }, watch, points, start, end, o.optInt("seconds", 30).coerceIn(5, 3600).toDouble(),
+            )
+        }
+
         fun read(o: JSONObject): CameraSetting {
             fun minute(key: String) = o.optInt(key).also { require(it in 0 until 1440) { "A time is not valid" } }
             return CameraSetting(
@@ -37,6 +61,7 @@ data class CameraSetting(
                 o.optInt("channel").also { require(it in 0..64) { "A camera number is not valid" } },
                 o.getString("name").trim().take(60).ifEmpty { "Camera" }, o.optBoolean("on", true),
                 o.optBoolean("animals", true), o.optBoolean("people"), minute("start"), minute("end"), o.optInt("seconds").coerceIn(0, 600),
+                o.optJSONArray("zones").objects().map(::zone).also { require(it.size <= MAX_ZONES) { "A camera can have up to $MAX_ZONES zones" } },
             )
         }
     }

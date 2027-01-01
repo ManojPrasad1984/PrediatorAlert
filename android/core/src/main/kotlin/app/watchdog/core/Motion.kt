@@ -100,6 +100,7 @@ class CoverMonitor(private val seconds: Double = 10.0, private val minDetail: Do
     private var last = 0.0
     private var since: Double? = null
     private var reported = false
+    var covered = false; private set
 
     fun update(grey: FloatArray, now: Double): Boolean {
         var sum = 0.0
@@ -113,7 +114,7 @@ class CoverMonitor(private val seconds: Double = 10.0, private val minDetail: Do
             last = now
             return false
         }
-        val covered = before >= minDetail && detail < before * 0.25
+        covered = before >= minDetail && detail < before * 0.25
         var result = false
         if (covered) {
             val start = since ?: now.also { since = it }

@@ -40,12 +40,12 @@ class ParityTest {
             val (classes, limit) = setup
             var same = 0; var differ = 0; var found = 0; var worst = 0.0
             var ms = 0L
-            Detector(listOf(YoloModel(env, File(dir, "$name.onnx").readBytes(), classes))).use { det ->
+            Detector(YoloModel(env, File(dir, "$name.onnx").readBytes(), classes), null).use { det ->
                 val photos = ref.getJSONObject(name)
                 for (photo in photos.keySet().sorted()) {
                     val img = load(File(dir, "photos/$photo"))
                     val t = System.nanoTime()
-                    val got = det.detect(img)
+                    val got = det.animals(img)
                     ms += (System.nanoTime() - t) / 1_000_000
                     val want = photos.getJSONArray(photo).map { it as org.json.JSONArray }
                     for (s in classes.keys) {

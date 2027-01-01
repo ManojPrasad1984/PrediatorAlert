@@ -2,14 +2,14 @@
 
 Turns an Android phone on a charger into the site detector, in place of a PC. It reads a
 CCTV recorder or IP cameras over the local network (or uses the phone's own camera), looks
-for animals and people on the phone, and contacts the server only for an alert and a heartbeat.
+for people, vehicles and animals on the phone, and contacts the server only for an alert and a heartbeat.
 
 * `core/`: detection, movement check, alert rules, finding and reading cameras, linking, sending. Plain Kotlin, so
   it is tested on any computer against the Python version.
 * `app/`: the Android app. Android 8.0 or newer, 64-bit and 32-bit ARM.
 
-It uses the same models at full precision and the same rules as `predatoralert/`:
-`watchdog-v0` for tigers, leopards and bears, `yolo11n` for people.
+It looks for people and vehicles in two steps (see Theft rules), and with our own `watchdog-v0` for
+tigers, leopards and bears, with the same rules as `predatoralert/`.
 
 ## Build
 
@@ -17,8 +17,9 @@ It uses the same models at full precision and the same rules as `predatoralert/`
 
    ```
    python -m predatoralert.export_onnx models/watchdog-v0.pt --out android/app/src/main/assets/watchdog-v0.onnx
-   python -m predatoralert.export_onnx yolo11n.pt --out android/app/src/main/assets/yolo11n.onnx
    ```
+   Put `scout.onnx` and `judge.onnx` (see Theft rules) in the same folder. `python tools/half_weights.py in.onnx out.onnx`
+   halves their size; the phone unpacks them while loading and computes as before.
 2. Install JDK 21, Gradle 8.14 and the Android SDK (platform 36), and set `ANDROID_HOME`.
 3. `cd android && gradle :app:assembleRelease`. The APK is in `app/build/outputs/apk/release/`.
    `-PwatchdogServer=https://...` builds in the owner's server, so clients only type a code.
@@ -40,7 +41,7 @@ It uses the same models at full precision and the same rules as `predatoralert/`
 * `WATCHDOG_MODELS` (folder with `scout.onnx`, `judge.onnx`) and `WATCHDOG_CLIP_TEST` (folders with one picture a
   second and `zones.txt`, lines like `Diesel tank|STAY|30|.1,.2 .4,.2 .4,.6`) print the theft alerts of a real recording.
 
-## Theft rules (in `core/`, not yet used by the app)
+## Theft rules (in `core/`)
 
 * `SecurityDetector`: YOLOX-Tiny (Apache 2.0) looks at every picture. Only if it suspects a person does RF-DETR Nano
   (Apache 2.0) look again. RF-DETR Atto, Femto and Pico are NOT free to use this way.

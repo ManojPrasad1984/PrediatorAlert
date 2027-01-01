@@ -56,4 +56,15 @@ class SiteSettingsTest {
         assertFalse(b.due(1199.0, 600, "a")); assertTrue(b.due(1200.0, 600, "a")); assertTrue(b.due(1001.0, 600, "b"))
         assertFalse(b.due(1004.0, 5, "a")); assertTrue(b.due(1005.0, 5, "a")); assertTrue(b.due(900.0, 5, "a"))
     }
+
+    @Test fun `zones are kept, and take over the people of their camera`() {
+        val text = """{"id":"a","channel":0,"name":"Yard","animals":false,"people":true,"zones":[
+            {"id":"z1","name":"the tank","watch":"stay","points":[[0.1,0.2],[0.5,0.2],[0.5,0.75]],"start":1320,"end":360,"seconds":20}]}"""
+        val c = CameraSetting.read(JSONObject(text))
+        assertEquals(Zone("z1", "the tank", Watch.STAY, listOf(Point(.1f, .2f), Point(.5f, .2f), Point(.5f, .75f)), 1320, 360, 20.0), c.zones.single())
+        assertEquals(c, CameraSetting.read(JSONObject(c.json().toString())))
+        assertEquals(0, c.rules().size)
+        assertEquals(1, c.copy(zones = listOf(c.zones[0].copy(watch = Watch.PARKED))).rules().size)
+        for (bad in listOf("[0.5,1.2]" to "[0.5,0.75]", "\"fly\"" to "\"stay\"")) assertFailsWith<IllegalArgumentException> { CameraSetting.read(JSONObject(text.replace(bad.second, bad.first))) }
+    }
 }

@@ -48,7 +48,7 @@ class SecurityDetector(
     }
 
     /** First step alone: everything it suspects. */
-    internal fun look(img: RgbaImage): List<Detection> {
+    fun look(img: RgbaImage): List<Detection> {
         val n = scout.size
         val scale = min(n.toFloat() / img.height, n.toFloat() / img.width)
         // Top left corner, grey 114 elsewhere, blue first, 0..255: as the model was trained.
@@ -71,7 +71,7 @@ class SecurityDetector(
     }
 
     /** Second step alone. */
-    internal fun judge(img: RgbaImage): List<Detection> {
+    fun judge(img: RgbaImage): List<Detection> {
         judge.load(img, judge.size, judge.size, false) { c, v -> if (c < 0) 0f else (v / 255f - MEAN[c]) / STD[c] }
         val out = judge.run()
         val boxes = out.getValue("dets")

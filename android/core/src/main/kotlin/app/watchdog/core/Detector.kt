@@ -97,7 +97,6 @@ class YoloModel(
     private val inputName: String
     private val species: Array<String?> // by class number
     val inputSize: Int
-    val finds: Set<String> = classMap.values.toSet()
 
     init {
         session = OrtSession.SessionOptions().use { opts ->
@@ -180,17 +179,25 @@ class YoloModel(
     }
 }
 
-/** Runs one or two models on the same picture. Not thread-safe: use from one thread. */
-class Detector(private val models: List<YoloModel>) : AutoCloseable {
-    private val box = Letterbox(models.first().inputSize)
+/**
+ * What the phone looks with: our own model for animals, and [security] for people and vehicles.
+ * Only what a camera needs runs. Not thread-safe: use from one thread.
+ */
+class Detector(private val animals: YoloModel?, val security: SecurityDetector?) : AutoCloseable {
+    private val box = animals?.let { Letterbox(it.inputSize) }
 
-    /** [animals], [people]: what this camera is for. A model that is not needed does not run. */
-    fun detect(img: RgbaImage, animals: Boolean = true, people: Boolean = true): List<Detection> {
-        val needed = models.filter { if (it.finds == setOf("person")) people else animals }
-        if (needed.isEmpty()) return emptyList()
-        box.load(img)
-        return needed.flatMap { it.detect(box, img.width, img.height) }
+    fun detect(img: RgbaImage, camera: String, now: Double, animals: Boolean, people: Boolean, vehicles: Boolean): List<Detection> = buildList {
+        if (animals && this@Detector.animals != null) addAll(animals(img))
+        if ((people || vehicles) && security != null) addAll(security.detect(img, camera, now, vehicles))
     }
 
-    override fun close() = models.forEach { it.close() }
+    fun animals(img: RgbaImage): List<Detection> {
+        box!!.load(img)
+        return animals!!.detect(box, img.width, img.height)
+    }
+
+    override fun close() {
+        animals?.close()
+        security?.close()
+    }
 }

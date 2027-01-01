@@ -5,17 +5,17 @@ import app.watchdog.core.Alert
 import org.json.JSONObject
 import java.io.File
 
-data class SavedAlert(val id: Long, val camera: String, val species: String, val confidence: Double, val time: Double, val photo: File)
+data class SavedAlert(val id: Long, val camera: String, val species: String, val confidence: Double, val time: Double, val photo: File, val text: String)
 
 /** Alerts kept on the phone, so nothing depends on the server. */
 class AlertLog(context: Context) {
     private val dir = File(storage(context).filesDir, "alerts").apply { mkdirs() }
 
-    fun save(id: Long, a: Alert, photo: ByteArray) {
+    fun save(id: Long, a: Alert, photo: ByteArray, text: String) {
         File(dir, "$id.jpg").writeBytes(photo)
         File(dir, "$id.json").writeText(
             JSONObject().put("camera", a.camera).put("species", a.species)
-                .put("confidence", a.confidence.toDouble()).put("time", a.time).toString(),
+                .put("confidence", a.confidence.toDouble()).put("time", a.time).put("text", text).toString(),
         )
         records().drop(KEEP).forEach { it.delete(); File(dir, it.nameWithoutExtension + ".jpg").delete() }
     }
@@ -28,7 +28,7 @@ class AlertLog(context: Context) {
             val o = JSONObject(f.readText())
             SavedAlert(
                 f.nameWithoutExtension.toLong(), o.getString("camera"), o.getString("species"),
-                o.getDouble("confidence"), o.getDouble("time"), File(dir, f.nameWithoutExtension + ".jpg"),
+                o.getDouble("confidence"), o.getDouble("time"), File(dir, f.nameWithoutExtension + ".jpg"), o.optString("text"),
             )
         } catch (_: Exception) {
             null

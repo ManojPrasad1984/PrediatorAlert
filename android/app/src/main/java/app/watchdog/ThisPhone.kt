@@ -39,17 +39,19 @@ fun ownAddress(): InetAddress? = try {
 
 fun testPicture(c: Context): RgbaImage = c.assets.open("test-tiger.jpg").use { BitmapFactory.decodeStream(it) }.toImage()
 
-/** Looks for the tiger in the stored photo and measures the speed. */
+/** Looks for the tiger in the stored photo, and measures the speed of every model on this phone. */
 fun selfTest(c: Context): Pair<String, Boolean> {
     val image = testPicture(c)
-    return loadDetector(c, animals = true, people = false).use { d ->
-        d.detect(image)
+    fun time(look: () -> Unit): Long {
+        look()
         val start = System.nanoTime()
-        var found = d.detect(image)
-        repeat(4) { found = d.detect(image) }
-        val ms = (System.nanoTime() - start) / 5_000_000
-        val best = found.filter { it.species == "tiger" }.maxOfOrNull { it.confidence } ?: 0f
-        if (best >= 0.45f) "Passed. Tiger found, ${(best * 100).toInt()}% sure, $ms ms per check." to true
-        else "Failed. The tiger in the test photo was not found ($ms ms per check)." to false
+        repeat(3) { look() }
+        return (System.nanoTime() - start) / 3_000_000
+    }
+    return loadDetector(c, animals = true, people = true).use { d ->
+        val best = d.animals(image).filter { it.species == "tiger" }.maxOfOrNull { it.confidence } ?: 0f
+        val speed = "Speed: animals ${time { d.animals(image) }} ms, people ${time { d.security!!.look(image) }} ms, careful look ${time { d.security!!.judge(image) }} ms."
+        if (best >= 0.45f) "Passed. Tiger found, ${(best * 100).toInt()}% sure. $speed" to true
+        else "Failed. The tiger in the test photo was not found. $speed" to false
     }
 }

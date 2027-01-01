@@ -126,10 +126,11 @@ class Uplink(
 
     init { dir.mkdirs() }
 
-    fun queueAlert(cameraId: String, alert: Alert, photos: List<ByteArray>, test: Boolean = false) = queue(
+    fun queueAlert(cameraId: String, alert: Alert, photos: List<ByteArray>, test: Boolean = false, zone: ZoneAlert? = null) = queue(
         JSONObject().put("kind", "detection").put("ts", alert.time).put("camera_id", cameraId).put("test", test)
             .put("camera", alert.camera.take(80)).put("species", alert.species).put("rule", alert.rule.take(100))
-            .put("confidence", alert.confidence.toDouble().coerceIn(0.0, 1.0)),
+            .put("confidence", alert.confidence.toDouble().coerceIn(0.0, 1.0))
+            .apply { zone?.let { put("zone", it.zone.id).put("watch", it.zone.watch.name.lowercase()).put("text", it.text.take(200)).put("urgent", it.urgent) } },
         photos.filter { it.size <= MAX_PHOTO }.take(3),
     )
 

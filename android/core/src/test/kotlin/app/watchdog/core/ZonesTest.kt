@@ -79,7 +79,33 @@ class ZonesTest {
 
     @Test fun `someone who stays is reported again after a quarter of an hour`() {
         val w = watcher(yard())
-        assertEquals(2, (0..1000 step 4).sumOf { w.see(night + it, person(.7f, .8f)).size })
+        val all = (0..1000 step 4).flatMap { w.see(night + it, person(.7f, .8f)) }
+        // At once, pressing after 3 minutes, and again a quarter of an hour later would be at 1080 seconds.
+        assertEquals(listOf("Someone is in the yard", "Someone is still in the yard, after 3 minutes"), all.map { it.text })
+        assertEquals(listOf(false, true), all.map { it.urgent })
+        assertEquals(1, (1004..1100 step 4).sumOf { w.see(night + it, person(.7f, .8f)).size })
+    }
+
+    @Test fun `a second person makes it urgent, a passer-by does not`() {
+        val w = watcher(yard(Watch.STAY, 20.0))
+        val a = person(.6f, .8f)
+        val fired = (0..60).flatMap { t ->
+            val more = if (t >= 30) arrayOf(person(.9f, .8f)) else if (t == 15) arrayOf(person(.95f, .8f)) else arrayOf()
+            w.see(night + t, a, *more)
+        }
+        assertEquals(listOf("Someone has been at the yard for 20 seconds", "2 people have been at the yard for 40 seconds"), fired.map { it.text })
+        assertEquals(listOf(false, true), fired.map { it.urgent })
+    }
+
+    @Test fun `a vehicle that moves after someone was beside it is urgent`() {
+        fun run(x: Float) = watcher(yard(Watch.PARKED)).let { w ->
+            (0..100).flatMap { t ->
+                val who = if (t in 75..80) arrayOf(person(x, .82f)) else arrayOf()
+                if (t < 85) w.see(night + t, car(.6f), *who, grey = withCar(.6f)) else w.see(night + t, *who)
+            }
+        }
+        assertEquals(listOf("The vehicle at the yard has moved, soon after someone was beside it"), run(.57f).map { it.text })
+        assertEquals(listOf(false), run(.2f).map { it.urgent })
     }
 
     @Test fun `standing beside an upright tank counts as being at it`() {

@@ -94,10 +94,15 @@ data class Box(val x1: Float, val y1: Float, val x2: Float, val y2: Float) {
 
 data class ZoneAlert(
     val zone: Zone,
-    /** For the owner, such as "Someone has been at Diesel tank for 2 minutes". */
+    /** For the owner, such as "2 people have been at the diesel tank for 2 minutes". */
     val text: String,
     val detection: Detection,
     val time: Double,
+    /**
+     * More worrying than usual: several people, somebody who does not leave, or a vehicle that moves
+     * right after somebody was at it. Never used to hold an alert back, only to press harder.
+     */
+    val urgent: Boolean = false,
 )
 
 /**
@@ -122,10 +127,11 @@ class ZoneWatcher(
     }
 
     /** One person in one zone. */
-    private class Visit(val since: Double) {
+    private inner class Visit(val since: Double) {
         var last = since
         val seen = ArrayDeque<Float>()
         var alerted: Double? = null
+        val believed get() = seen.size >= 3 || seen.count { it >= sure } >= 2
     }
 
     /** A vehicle standing still. */
@@ -135,6 +141,7 @@ class ZoneWatcher(
         var patch: FloatArray? = null
         var missing: Double? = null
         var missed = 0
+        var visited = -1e9 // when somebody was last beside it
         val settled get() = looks >= 4 && last - since >= SETTLE
     }
 
@@ -142,6 +149,7 @@ class ZoneWatcher(
     private val parked = HashMap<String, MutableList<Parked>>()
     private val left = mutableListOf<Pair<Box, Double>>() // vehicles that were reported
     private val quietUntil = HashMap<String, Double>()
+    private val urgentAt = HashMap<String, Double>()
 
     fun armed(now: Double) = zones.any { it.armed(now, zoneId()) }
 
@@ -171,12 +179,17 @@ class ZoneWatcher(
                 if (clear) vehicleGone(z, vehicles, people.map { it.second }, grey, now)?.let { alerts += it }
                 continue
             }
-            people.forEachIndexed { i, (d, b) ->
-                if (inZone(z, b)) visit(z, matched[i], d, now)?.let { alerts += it }
-            }
+            val inside = people.indices.filter { inZone(z, people[it].second) }
+            for (i in inside) see(z, matched[i], people[i].first, now)
+            for (i in inside) judge(z, matched[i], people[i].first, inside.map { matched[it] }, now)?.let { alerts += it }
         }
         return alerts
     }
+
+    /** Feet within half a vehicle of it: a person in front of or next to it, not one far behind. */
+    private fun beside(person: Box, vehicle: Box) =
+        person.cx > vehicle.x1 - vehicle.width / 2 && person.cx < vehicle.x2 + vehicle.width / 2 &&
+            person.y2 > vehicle.cy && person.y2 < vehicle.y2 + vehicle.height / 2
 
     private fun inZone(z: Zone, b: Box): Boolean {
         // Entering is about where the feet are, so someone walking past in front of a yard is not in it.
@@ -187,22 +200,39 @@ class ZoneWatcher(
         return ofBox >= 0.25f || ofZone >= 0.5f
     }
 
-    private fun visit(z: Zone, t: Track, d: Detection, now: Double): ZoneAlert? {
+    private fun see(z: Zone, t: Track, d: Detection, now: Double) {
         var v = t.visits[z.id]
         if (v == null || now - v.last > GAP) v = Visit(now).also { new -> new.alerted = v?.alerted; t.visits[z.id] = new }
         v.last = now
         v.seen.addLast(d.confidence)
         if (v.seen.size > 5) v.seen.removeFirst()
-        val believed = v.seen.size >= 3 || v.seen.count { it >= sure } >= 2
+    }
+
+    private fun judge(z: Zone, t: Track, d: Detection, inside: List<Track>, now: Double): ZoneAlert? {
+        val v = t.visits.getValue(z.id)
         val stayed = now - v.since
-        if (!believed || z.watch == Watch.STAY && stayed < z.seconds) return null
-        if (v.alerted?.let { now - it < remind } == true) return null
-        // Somebody else shortly after the first is the same event.
-        if (v.alerted == null && now < (quietUntil[z.id] ?: 0.0)) return null
+        if (!v.believed || z.watch == Watch.STAY && stayed < z.seconds) return null
+        // Passers-by do not count: with STAY only those who stayed as well.
+        val count = inside.map { it.visits.getValue(z.id) }
+            .count { it.believed && (z.watch != Watch.STAY || now - it.since >= z.seconds / 2) }
+        val long = stayed >= if (z.watch == Watch.STAY) max(120.0, z.seconds * 3) else 180.0
+        val urgent = count >= 2 || long
+        val rises = urgent && now - (urgentAt[z.id] ?: -1e9) >= remind
+        if (!rises) {
+            if (v.alerted?.let { now - it < remind } == true) return null
+            // Somebody else shortly after the first is the same event.
+            if (v.alerted == null && now < (quietUntil[z.id] ?: 0.0)) return null
+        }
+        if (urgent) urgentAt[z.id] = now
         v.alerted = now
         quietUntil[z.id] = now + cooldown
-        val text = if (z.watch == Watch.STAY) "Someone has been at ${z.name} for ${span(stayed)}" else "Someone is in ${z.name}"
-        return ZoneAlert(z, text, d, now)
+        val who = if (count >= 2) "$count people" else "Someone"
+        val text = when {
+            z.watch == Watch.STAY -> "$who ${if (count >= 2) "have" else "has"} been at ${z.name} for ${span(stayed)}"
+            long -> "$who ${if (count >= 2) "are" else "is"} still in ${z.name}, after ${span(stayed)}"
+            else -> "$who ${if (count >= 2) "are" else "is"} in ${z.name}"
+        }
+        return ZoneAlert(z, text, d, now, urgent)
     }
 
     /** Gives each person the track of the nearest earlier one. Checks can be seconds apart, so boxes need not touch. */
@@ -239,6 +269,7 @@ class ZoneWatcher(
         var alert: ZoneAlert? = null
         val gone = mutableListOf<Parked>()
         for (p in list) {
+            if (people.any { beside(it, p.box) }) p.visited = now
             val here = free.maxByOrNull { it.second.iou(p.box) }?.takeIf { it.second.iou(p.box) >= 0.6f }
             if (here != null) {
                 free.remove(here)
@@ -272,7 +303,8 @@ class ZoneWatcher(
             if (left.any { (b, t) -> now - t < cooldown && b.iou(p.box) > 0.3f }) continue
             left.removeAll { now - it.second >= cooldown }
             left += p.box to now
-            alert = ZoneAlert(z, "The vehicle at ${z.name} has moved", p.detection, now)
+            alert = if (now - p.visited < 300) ZoneAlert(z, "The vehicle at ${z.name} has moved, soon after someone was beside it", p.detection, now, urgent = true)
+            else ZoneAlert(z, "The vehicle at ${z.name} has moved", p.detection, now)
         }
         list.removeAll(gone)
         for ((d, b) in free) if (d.confidence >= VEHICLE_NEW && list.none { it.box.iou(b) >= 0.6f }) list += Parked(b, now, d).also { it.patch = patch(grey, b) }

@@ -33,24 +33,31 @@ It uses the same models at full precision and the same rules as `predatoralert/`
   PC version found: `{"watchdog-v0": {"a.jpg": [["tiger", 0.83, x1, y1, x2, y2]]}, "yolo11n": {}}`).
 * `WATCHDOG_SERVER_TEST`: the link of a fresh code from a running test server (`ownerapp`),
   `http://127.0.0.1:8080/link?code=12345678`. It raises an alert there, so never use a live one.
+* `WATCHDOG_BROWSER_LOGIN`: `public key|private key|locked login`, made with WebCrypto.
 * `WATCHDOG_RTSP_TEST`: `rtsp://...|file.h264` saves 60 pictures of a camera to the file.
 * `WATCHDOG_FIND_TEST`: `user|password` of a recorder on port 554 of this computer.
 
 ## Good to know
 
-* **Recorder password:** checked once before each connection. A refused password is never
-  tried again until it is changed, because recorders lock the account.
+* **The phone is view-only.** The owner sets everything in the owner's app. On the phone are left: linking,
+  what Android asks for on the phone itself, and how things are. While the link works nobody can link
+  the phone to somebody else, and a phone that changes to another account starts empty.
+* **Settings** come whole with the answer to a heartbeat, with a number (`rev`) that the phone reports back.
+* **Recorder login:** the owner's browser locks it with this phone's public key. The address is inside it and
+  must be on the site's own network. A refused password is never tried again until the owner says so,
+  because recorders lock the account.
+* **Locked phone:** hand a new or reset phone to the app and nobody can leave or remove it:
+  `adb shell dpm set-device-owner app.watchdog.site/app.watchdog.AdminReceiver` before any account is added.
+  A phone in normal use can't be locked this way: set a screen lock that only the owner knows.
+  The app keeps its data where it can be read before the first unlock, so it goes on after a power cut.
 * **Finding cameras:** asks the way the makers' own tools do (CP PLUS and Dahua, Hikvision,
   ONVIF) and looks which addresses offer video on port 554. It never logs in by itself.
-* **Linking:** the owner's app shows a code. Each phone gets its own key. The recorder's address
-  and password never leave the phone.
-* **Free server:** heartbeats go out when the hour strikes, so many phones wake it only once an
-  hour. A camera turned off in the owner's app is still watched, and the server drops its alerts,
-  because the phone hears of a change up to an hour later.
+* **Free server:** reports go out every ten minutes on the clock, so all phones wake it together, every five
+  seconds while the owner sets up, and at once when something goes wrong (`Problems.kt`).
 * **Own video reader:** ExoPlayer builds addresses that CP PLUS and Dahua recorders refuse.
 * **No usage data:** ONNX Runtime's reporting to its maker is taken out of the app.
 * **Many cameras:** with 3 or more, the recorder's light stream is used. The app shows how
-  often each camera is checked. "Start the 10-camera test" measures the worst case.
+  often each camera is checked. The 10-camera test from the owner's app measures the worst case.
 * **After a phone restart** Android does not let an app use the phone's own camera until someone
   opens it. The app says so and tells the owner. CCTV cameras carry on by themselves.
 * **Limits:** no video clips (the recorder has them), no zones yet, no "camera was turned" check.

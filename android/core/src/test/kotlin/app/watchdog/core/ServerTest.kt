@@ -49,13 +49,13 @@ class ServerTest {
     /** Against a running test server: WATCHDOG_SERVER_TEST="https://server/link?code=12345678". Never use a live one. */
     @Test fun `the owner server accepts what we send`() {
         val code = LinkCode.parse(System.getenv("WATCHDOG_SERVER_TEST").orEmpty()) ?: return
-        val linked = link(code.server!!, code.code, "Test phone", "t")
+        val linked = link(code.server!!, code.code, "Test phone", "t", PhoneKey.create().publicKey)
         assertTrue(linked.siteName.isNotEmpty())
-        assertTrue(assertFailsWith<IOException> { link(code.server, code.code, "Test phone", "t") }.message!!.isNotEmpty()) // one use only
+        assertTrue(assertFailsWith<IOException> { link(code.server, code.code, "Test phone", "t", PhoneKey.create().publicKey) }.message!!.isNotEmpty()) // one use only
         val dir = tmp()
         var news: JSONObject? = null
         val up = Uplink(dir, { linked.config }, "t") { news = it }
-        val phone = PhoneReport(listOf(CameraReport("c1", "Gate", true), CameraReport("c2", "Pool", false, on = false)), 80, true, 31f)
+        val phone = JSONObject("""{"rev":0,"cameras_total":1,"cameras":[{"id":"c1","name":"Gate","online":true,"on":true},{"id":"c2","name":"Pool","online":false,"on":false}],"battery":80,"charging":true,"temp_c":31.0}""")
         assertTrue(up.heartbeat(phone), "${up.state}")
         assertEquals(linked.siteName, news!!.getString("site_name"))
         up.queueHealth("Phone lost power", alert.time)

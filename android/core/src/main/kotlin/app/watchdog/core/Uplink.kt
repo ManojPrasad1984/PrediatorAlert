@@ -51,16 +51,18 @@ data class LinkCode(val server: String?, val code: String) {
     }
 }
 
-class Linked(val config: ServerConfig, val siteName: String)
+/** [account] is the same for every phone of one owner. */
+class Linked(val config: ServerConfig, val siteName: String, val account: String, val news: JSONObject)
 
 /** Trades the code for this phone's own key. Throws [IOException] with a text for the person. */
-fun link(server: String, code: String, device: String, version: String): Linked {
+fun link(server: String, code: String, device: String, version: String, publicKey: String): Linked {
     val url = server.trim().trimEnd('/')
     ServerConfig.addressProblem(url)?.let { throw IOException(it) }
     val body = JSONObject().put("code", code).put("device_name", device.take(80)).put("app_version", version)
+        .put("api", 2).put("public_key", publicKey)
     val r = post("$url/v1/link", null, "application/json", body.toString().toByteArray())
     val key = r.json?.optString("key").orEmpty()
-    if (r.code == 200 && key.isNotEmpty()) return Linked(ServerConfig(url, key), r.json!!.optString("site_name"))
+    if (r.code == 200 && key.isNotEmpty()) return Linked(ServerConfig(url, key), r.json!!.optString("site_name"), r.json.optString("account"), r.json)
     throw IOException(
         r.json?.optString("detail")?.takeIf { it.isNotEmpty() } ?: when (r.code) {
             0 -> "The server does not answer. Check this phone's internet."
@@ -70,10 +72,6 @@ fun link(server: String, code: String, device: String, version: String): Linked 
         },
     )
 }
-
-/** [on] is false when the person turned the camera off on this phone. */
-data class CameraReport(val id: String, val name: String, val online: Boolean, val on: Boolean = true)
-data class PhoneReport(val cameras: List<CameraReport>, val battery: Int, val charging: Boolean, val temperature: Float)
 
 private class Reply(val code: Int, val json: JSONObject?)
 
@@ -96,7 +94,7 @@ private fun post(url: String, key: String?, type: String, body: ByteArray): Repl
         c.disconnect()
     }
 } catch (e: HttpRetryException) {
-    Reply(e.responseCode(), null) // how Java reports a 401
+    Reply(e.responseCode(), null) // how Java reports a 401 on a PC
 } catch (_: IOException) {
     Reply(0, null)
 }
@@ -108,7 +106,7 @@ private fun InputStream.readUpTo(limit: Int): ByteArray {
     return out.toByteArray()
 }
 
-enum class SendState { NOT_SET_UP, WAITING, OK, UNREACHABLE, KEY_REFUSED, SERVER_ERROR }
+enum class SendState { NOT_SET_UP, WAITING, OK, UNREACHABLE, KEY_REFUSED, SERVER_ERROR, REPLACED, UNLINKED }
 
 /**
  * Sends alerts and health messages. They are written to [dir] first and removed only
@@ -195,18 +193,14 @@ class Uplink(
         true
     }
 
-    fun heartbeat(phone: PhoneReport): Boolean = synchronized(sendLock) {
+    /** Tells the server how things are. Its answer goes to [onNews]. */
+    fun heartbeat(body: JSONObject): Boolean = synchronized(sendLock) {
         val cfg = config()
         if (cfg == null || cfg.problem() != null) {
             state = SendState.NOT_SET_UP
             return false
         }
-        val on = phone.cameras.filter { it.on }
-        val body = JSONObject().put("cameras_total", on.size)
-            .put("cameras_offline", JSONArray(on.filter { !it.online }.map { it.name }))
-            .put("cameras", JSONArray(phone.cameras.map { JSONObject().put("id", it.id).put("name", it.name).put("online", it.online).put("on", it.on) }))
-            .put("battery", phone.battery).put("charging", phone.charging).put("temp_c", phone.temperature.toDouble()).put("app_version", version)
-        return post(cfg, "/v1/heartbeat", "application/json", body.toString().toByteArray()) == 200
+        return post(cfg, "/v1/heartbeat", "application/json", body.put("api", 2).put("app_version", version).toString().toByteArray()) == 200
     }
 
     /** One small picture, so the owner sees what each camera sees. */
@@ -236,7 +230,8 @@ class Uplink(
         state = when (r.code) {
             200 -> { lastOk = System.currentTimeMillis(); SendState.OK }
             0 -> SendState.UNREACHABLE
-            401, 403 -> SendState.KEY_REFUSED
+            // Only these two words mean that the owner did it. Anything else may be a fault, and the phone keeps watching.
+            401, 403 -> when (r.json?.optString("reason")) { "replaced" -> SendState.REPLACED; "unlinked" -> SendState.UNLINKED; else -> SendState.KEY_REFUSED }
             else -> SendState.SERVER_ERROR
         }
         if (r.code == 200) r.json?.let(onNews)

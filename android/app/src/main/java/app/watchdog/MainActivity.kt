@@ -3,51 +3,57 @@ package app.watchdog
 import android.Manifest
 import android.annotation.SuppressLint
 import android.app.Activity
-import android.app.AlertDialog
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.BitmapFactory
+import android.net.ConnectivityManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
-import android.os.PowerManager
 import android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS
 import android.provider.Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS
+import android.provider.Settings.ACTION_WIFI_SETTINGS
+import android.text.InputType
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.view.WindowInsets
+import android.view.inputmethod.InputMethodManager
 import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
-import app.watchdog.core.Alert
-import app.watchdog.core.Detection
+import app.watchdog.core.CameraSetting
+import app.watchdog.core.Level
+import app.watchdog.core.LinkCode
 import app.watchdog.core.SendState
-import app.watchdog.core.Uplink
-import java.io.File
+import app.watchdog.core.ServerConfig
+import app.watchdog.core.link
 import java.text.DateFormat
 import java.util.Date
 import kotlin.concurrent.thread
 
-/** The frame, and the Watch and Alerts pages. The pages for setting up are in SetupPages.kt. */
+/**
+ * The screen of the site phone. It only shows how things are: the owner sets everything in the owner's app.
+ * What is left here is what nobody can do from far away: linking, and what Android asks for on the phone itself.
+ */
 class MainActivity : Activity() {
-    lateinit var ui: Ui; private set
-    lateinit var settings: Settings; private set
+    private lateinit var ui: Ui
+    private lateinit var settings: Settings
     private lateinit var content: FrameLayout
     private lateinit var tabs: List<TextView>
     private lateinit var bar: View
-    private lateinit var setup: SetupPages
     private val clock = Handler(Looper.getMainLooper())
     private var refresh: () -> Unit = {}
-    private var back: (() -> Unit)? = null
-    /** Ends what the page on the screen started, such as the camera. */
     private var leave: () -> Unit = {}
     private var afterPermission: (() -> Unit)? = null
+    private var tab = 0
+    private var linkPage = false
+    private var offlineSince = 0L
     /** Grows with every page, so slow work can tell that its page is gone. */
     private var visit = 0
 
@@ -55,15 +61,16 @@ class MainActivity : Activity() {
         super.onCreate(saved)
         ui = Ui(this)
         settings = Settings(this)
-        setup = SetupPages(this)
+        // The page also shows over the screen lock, so the phone can have a lock that only the owner knows.
+        if (Build.VERSION.SDK_INT >= 27) setShowWhenLocked(true)
         content = FrameLayout(this)
-        tabs = listOf("Watch", "Alerts", "Setup").mapIndexed { i, name ->
+        tabs = listOf("Watch", "Alerts").mapIndexed { i, name ->
             ui.text(name, 16f, bold = true).apply {
                 gravity = Gravity.CENTER
                 minHeight = ui.dp(56)
                 isClickable = true
                 isFocusable = true
-                setOnClickListener { tab(i) }
+                setOnClickListener { show(i) }
             }
         }
         bar = ui.row(*tabs.toTypedArray())
@@ -81,13 +88,13 @@ class MainActivity : Activity() {
         }
         if (Build.VERSION.SDK_INT < 30) root.fitsSystemWindows = true
         setContentView(root)
-        if (settings.ready) tab(0) else setup.welcome()
+        show(0)
     }
 
     override fun onResume() {
         super.onResume()
         Status.screenOpen = true
-        if (settings.on) GuardService.start(this) // also brings the phone's own camera back after a restart
+        if (settings.busy) GuardService.start(this) // also brings the phone's own camera back after a restart
         tick()
     }
 
@@ -103,98 +110,156 @@ class MainActivity : Activity() {
         super.onDestroy()
     }
 
+    /** Never leaves the app for good: the watching goes on behind it. */
     @Deprecated("The simple way to handle Back without a library")
     override fun onBackPressed() {
-        back?.let { it() } ?: finish()
+        if (tab != 0) show(0) else if (!Lock.active(this)) moveTaskToBack(true)
     }
 
     private fun tick() {
+        Lock.update(this, settings)
+        if (linkPage != needsLink()) show(0)
         refresh()
         clock.removeCallbacksAndMessages(null)
         clock.postDelayed(::tick, 1000)
     }
 
-    /** Puts a page on the screen. [back] null: this is a main page. */
-    fun page(view: View, back: (() -> Unit)? = null, withTabs: Boolean = false, leave: () -> Unit = {}, refresh: () -> Unit = {}) {
+    /** As long as the link works there is no way to link the phone to somebody else. */
+    private fun needsLink() = !settings.linked || Status.server == SendState.KEY_REFUSED
+
+    private fun show(i: Int) {
+        tab = i
+        linkPage = needsLink()
+        tabs.forEachIndexed { n, t -> t.setTextColor(ui.color(if (n == i) R.color.ink else R.color.soft)); t.isSelected = n == i }
+        if (i == 1) alertsPage() else if (linkPage) linkPage() else watchPage()
+    }
+
+    private fun page(view: View, leave: () -> Unit = {}, refresh: () -> Unit = {}) {
         val old = this.leave
-        this.leave = {}
+        this.leave = leave
         old()
         visit++
-        this.leave = leave
-        this.back = back
         this.refresh = refresh
-        bar.shown(withTabs)
-        currentFocus?.let { getSystemService(android.view.inputmethod.InputMethodManager::class.java).hideSoftInputFromWindow(it.windowToken, 0) }
+        bar.shown(settings.cameras.isNotEmpty() || settings.linked)
+        currentFocus?.let { getSystemService(InputMethodManager::class.java).hideSoftInputFromWindow(it.windowToken, 0) }
         content.removeAllViews()
         content.addView(ScrollView(this).apply { addView(view); isFillViewport = true })
         refresh()
     }
 
-    fun tab(i: Int) {
-        tabs.forEachIndexed { n, t ->
-            t.setTextColor(ui.color(if (n == i) R.color.ink else R.color.soft))
-            t.alpha = if (n == i) 1f else 0.8f
-            t.isSelected = n == i
+    private fun toast(s: String) = Toast.makeText(this, s, Toast.LENGTH_LONG).show()
+
+    // ---- Linking ----------------------------------------------------------------------
+
+    private fun linkPage() {
+        val camera = ImageView(this).apply { adjustViewBounds = true; contentDescription = "Picture of the camera, to scan the code"; shown(false) }
+        var scanner: QrScanner? = null
+        val code = ui.field("", "1234 5678", InputType.TYPE_CLASS_PHONE)
+        val server = ui.field(settings.serverUrl.ifEmpty { BuildConfig.SERVER }, "https://", InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI)
+        val result = ui.badge("", false).apply { shown(false) }
+        var working = false
+        fun say(text: String, good: Boolean = false) {
+            result.text = text
+            result.setTextColor(ui.color(if (good) R.color.good else R.color.bad))
+            result.shown(true)
         }
-        when (i) { 0 -> watchPage(); 1 -> alertsPage(); else -> setup.menu() }
-    }
-
-    fun toast(s: String) = Toast.makeText(this, s, Toast.LENGTH_LONG).show()
-
-    /** Slow work, with its result on the screen only if the person is still on this page. */
-    fun <T> background(work: () -> T, done: (Result<T>) -> Unit) {
-        val v = visit
-        thread {
-            val r = runCatching(work)
-            runOnUiThread { if (v == visit) done(r) }
+        fun trade(c: LinkCode) {
+            if (working) return
+            val url = c.server ?: server.text.toString().trim()
+            if (url.isEmpty()) return say("Type the server address too, or scan the QR code.")
+            ServerConfig.addressProblem(url)?.let { return say(it) }
+            working = true
+            say("Linking. A sleeping server can take half a minute.", good = true)
+            val v = visit
+            thread {
+                val r = runCatching { link(url, c.code, phoneName(), BuildConfig.VERSION_NAME, settings.phoneKey.publicKey) }
+                r.getOrNull()?.let(settings::link) // also if the page is gone: the code is used up
+                runOnUiThread {
+                    working = false
+                    if (r.isSuccess) { Status.server = SendState.WAITING; GuardService.restart(this) }
+                    if (v != visit) return@runOnUiThread
+                    r.exceptionOrNull()?.let { return@runOnUiThread say(it.message ?: "That did not work.") }
+                    toast("Linked to ${settings.siteName}")
+                    show(0)
+                }
+            }
         }
+        lateinit var scan: View
+        scan = ui.button("Scan the QR code", main = true) {
+            permission(Manifest.permission.CAMERA) {
+                scan.shown(false)
+                camera.shown(true)
+                scanner = QrScanner(this, camera, onText = { text ->
+                    val c = LinkCode.parse(text)
+                    if (c == null) { if (!working) say("This is not a WatchDog code.") } else { scanner?.stop(); camera.shown(false); scan.shown(true); trade(c) }
+                }, onProblem = { camera.shown(false); scan.shown(true); say("The camera did not start. Type the code instead.") }).also { it.start() }
+            }
+        }
+        val watching = settings.on && settings.cameras.isNotEmpty()
+        val refused = settings.linked
+        page(
+            ui.column(
+                ui.text(if (refused) "Link this phone again" else "Link this phone to the owner", 30f, bold = true).apply { setPadding(0, ui.dp(24), 0, ui.dp(12)) },
+                ui.badge(settings.ended, false).apply { shown(settings.ended.isNotEmpty()) },
+                ui.badge("This phone goes on watching, but the owner gets no alerts from it.", false).apply { shown(watching || refused) },
+                ui.card(
+                    ui.text("1. Put this phone on its charger and connect it to the same Wi-Fi as the cameras."),
+                    ui.text("2. The owner opens the WatchDog owner app, signs in and taps Link the site phone."),
+                    ui.text("3. Scan the code that it shows. The owner sets up everything else there."),
+                    scan, camera,
+                ).apply { (layoutParams as LinearLayout.LayoutParams).topMargin = ui.dp(12) },
+                result,
+                ui.card(
+                    ui.heading("Or type the code"), ui.labelled("Code", code), ui.labelled("Server address", server).apply { shown(BuildConfig.SERVER.isEmpty()) },
+                    ui.button("Link") { LinkCode.parse(code.text.toString())?.let(::trade) ?: say("The code has 8 digits.") },
+                ),
+                ui.note("WatchDog ${BuildConfig.VERSION_NAME}"),
+                pad = 16,
+            ),
+            leave = { scanner?.stop() },
+        )
     }
 
-    fun ask(title: String, text: String, yes: String, action: () -> Unit) {
-        AlertDialog.Builder(this).setTitle(title).setMessage(text).setPositiveButton(yes) { _, _ -> action() }.setNegativeButton("Cancel", null).show()
-    }
-
-    /** After a change in the setup. */
-    fun reload() { if (settings.on) GuardService.start(this, reload = true) }
-
-    // ---- Watch ------------------------------------------------------------------
+    // ---- How things are ------------------------------------------------------------------
 
     private fun watchPage() {
         val title = ui.text("", 26f, bold = true)
         val detail = ui.note("")
-        val button = ui.button("", main = true) { toggle() }
+        val todo = ui.column()
+        val problems = ui.column()
         val cameras = ui.column()
         val phone = ui.text("")
         val speed = ui.note("")
         val server = ui.text("")
-        val linkButton = ui.button("Link this phone") { setup.link() }
-        val fixes = ui.column()
-        var shown: List<Camera>? = null
-        var fixesShown: List<String>? = null
+        var camerasShown: List<CameraSetting>? = null
+        var todoShown: String? = null
+        var problemsShown: List<Pair<Level, String>>? = null
 
         val refresh = {
+            val test = settings.loadTest
             val list = Status.cameras.takeIf { Status.running }.orEmpty()
             val live = list.count { it.state == CameraState.LIVE }
-            val names = if (settings.loadTest) list.map { Camera(it.id, it.name, "", 0) } else settings.cameras
-            val off = names.count { it.off }
-            val missing = settings.missing()
+            val all = settings.cameras
+            val off = all.count { !it.on }
             title.text = when {
-                settings.on && settings.loadTest -> "Test with $live of ${list.size} cameras"
-                !settings.on -> "Not watching"
-                names.isNotEmpty() && off == names.size -> "Every camera is off"
+                test -> "Speed test with $live of ${list.size} cameras"
+                all.isEmpty() -> "Waiting for the owner"
+                !settings.on -> "The owner has paused watching"
+                off == all.size -> "Every camera is off"
                 !Status.running -> "Starting"
                 live == list.size -> if (live == 1) "Watching 1 camera" else "Watching $live cameras"
                 else -> "Watching $live of ${list.size} cameras"
             }
-            title.setTextColor(ui.color(if (settings.on && (names.isEmpty() || off < names.size) && (!Status.running || live == list.size)) R.color.good else R.color.bad))
-            detail.text = if (settings.loadTest) "No alerts are raised during this test. Let it run 15 minutes, then take a screenshot of this page."
-            else missing ?: listOfNotNull("animals".takeIf { settings.animals }, "people".takeIf { settings.people })
-                .joinToString(" and ", "Looking for ", " at ${settings.siteName}") +
-                if (off == 0) "" else if (off == 1) ". 1 camera is turned off" else ". $off cameras are turned off"
-            button.text = if (settings.on && settings.loadTest) "End the test" else if (settings.on) "Stop watching" else "Start watching"
+            title.setTextColor(ui.color(if (settings.on && list.isNotEmpty() && live == list.size) R.color.good else if (all.isEmpty() || off == all.size || !settings.on) R.color.ink else R.color.bad))
+            detail.text = when {
+                test -> "The owner started it. It ends by itself."
+                all.isEmpty() -> "This phone is linked to ${settings.siteName}. The owner now chooses the cameras in the owner app. Leave this phone on its charger."
+                else -> "${settings.siteName}. Only the owner can change settings, in the owner app."
+            }
 
-            if (shown != names) {
-                shown = names
+            val names = if (test) list.map { CameraSetting(it.id, "", 0, it.name) } else all
+            if (camerasShown != names) {
+                camerasShown = names
                 cameras.removeAllViews()
                 names.forEach { cameras.addView(cameraCard(it)) }
             }
@@ -202,92 +267,88 @@ class MainActivity : Activity() {
             for (n in 0 until cameras.childCount) (cameras.getChildAt(n).tag as () -> Unit)()
 
             val s = phoneStatus(this)
-            phone.text = "Battery ${s.percent}%, ${if (s.plugged) "charging" else "not on the charger"}, ${s.temperature.toInt()} °C" +
-                if (picturesPerSecond(s) < 3) ". Warm, so checking fewer pictures." else ""
-            phone.setTextColor(ui.color(if (s.plugged && s.temperature < 44) R.color.ink else R.color.bad))
+            phone.text = "Battery ${s.percent}%, ${if (s.plugged) "charging" else "not on the charger"}, ${s.temperature.toInt()} °C"
             val pace = list.map { it.checkSeconds }.filter { it > 0 }
             speed.text = "Each check takes ${Status.detectMs.toInt()} ms. WatchDog uses ${Status.memoryMb} MB of memory." +
                 if (pace.isEmpty()) "" else " Slowest camera is checked every %.1f seconds.".format(pace.max())
             speed.shown(Status.detectMs > 0)
-            val waiting = if (Status.waiting > 0) " ${Status.waiting} messages waiting." else ""
-            val refused = Status.running && Status.server == SendState.KEY_REFUSED
-            server.text = when {
-                !settings.linked -> "Not linked to an owner's account. Alerts stay on this phone."
-                !Status.running -> "Linked to ${settings.siteName}."
-                refused -> "This phone was removed from the owner's account. Link it again."
-                else -> when (Status.server) {
-                    SendState.OK -> "Linked to ${settings.siteName}. Connected."
-                    SendState.UNREACHABLE -> "No internet, or the server is away. Trying again."
-                    SendState.SERVER_ERROR -> "The server has a problem. Trying again."
-                    else -> "Connecting to the owner's account."
-                } + waiting
+            val fine = Status.server == SendState.OK || Status.server == SendState.WAITING
+            server.text = (if (fine) "Connected to the owner app." else "No contact with the owner app. Trying again.") + if (Status.waiting > 0) " ${Status.waiting} messages waiting." else ""
+            server.setTextColor(ui.color(if (fine) R.color.ink else R.color.bad))
+
+            val now = Status.problems.filter { !it.key.startsWith("setting:") }.map { it.level to it.text }
+            if (problemsShown != now) {
+                problemsShown = now
+                problems.removeAllViews()
+                now.forEach { (_, text) -> problems.addView(ui.badge(text, false).apply { layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { bottomMargin = ui.dp(12) } }) }
             }
-            server.setTextColor(ui.color(if (settings.linked && !refused) R.color.ink else R.color.bad))
-            linkButton.shown(!settings.linked || refused)
-            val todo = phoneFixes()
-            if (fixesShown != todo.map { it.first }) {
-                fixesShown = todo.map { it.first }
-                fixes.removeAllViews()
-                todo.forEach { (text, label, action) -> fixes.addView(ui.card(ui.text(text), ui.button(label) { action() })) }
+            val needs = missing(this, settings)
+            val noWifi = noNetwork()
+            val key = "$needs ${settings.makerDone} ${Lock.possible(this)} $noWifi"
+            if (todoShown != key) {
+                todoShown = key
+                todo.removeAllViews()
+                todoCards(needs, noWifi).forEach(todo::addView)
             }
         }
-        page(
-            ui.column(ui.card(title, detail, button), fixes, cameras, ui.card(ui.heading("This phone"), phone, server, speed, linkButton), pad = 16),
-            withTabs = true, refresh = refresh,
-        )
+        page(ui.column(ui.card(title, detail), todo, problems, cameras, ui.card(ui.heading("This phone"), phone, server, speed, ui.note("WatchDog ${BuildConfig.VERSION_NAME}")), pad = 16), refresh = refresh)
     }
 
-    private fun cameraCard(camera: Camera): View {
-        val name = camera.name
-        val picture = ImageView(this).apply { adjustViewBounds = true; contentDescription = "Newest picture from $name" }
+    private fun noNetwork(): Boolean {
+        val now = android.os.SystemClock.elapsedRealtime()
+        if (getSystemService(ConnectivityManager::class.java).activeNetwork != null) { offlineSince = 0; return false }
+        if (offlineSince == 0L) offlineSince = now
+        return now - offlineSince > 30_000
+    }
+
+    private fun cameraCard(camera: CameraSetting): View {
+        val picture = ImageView(this).apply { adjustViewBounds = true; contentDescription = "Newest picture from ${camera.name}" }
         val state = ui.note("")
-        val top = if (settings.loadTest) ui.heading(name) else ui.switch(name, !camera.off) { on ->
-            settings.cameras.find { it.id == camera.id }?.let { settings.change(it.copy(off = !on)) }
-            reload()
-            refresh()
-        }
-        return ui.card(top, state, picture).apply {
-            tag = tag@{
+        return ui.card(ui.heading(camera.name), state, picture).apply {
+            tag = {
                 val c = Status.cameras.find { it.id == camera.id }.takeIf { Status.running }
-                picture.shown(c?.preview != null && !camera.off)
-                if (camera.off || c == null) {
-                    state.text = if (camera.off) "Off. This camera is not being watched" else "Not watching"
-                    state.setTextColor(ui.color(if (camera.off) R.color.bad else R.color.soft))
-                    return@tag
+                val live = c?.state == CameraState.LIVE
+                picture.shown(c?.preview != null)
+                c?.preview?.let { picture.setImageBitmap(it) }
+                state.text = when {
+                    !camera.on -> "Turned off by the owner"
+                    c == null -> "Not watching"
+                    else -> c.state.label + if (live && c.checkSeconds > 0) ", checked every %.1f seconds".format(c.checkSeconds) else ""
                 }
-                val live = c.state == CameraState.LIVE
-                val muted = camera.id in settings.muted
-                val pace = if (live && c.checkSeconds > 0) ", checked every %.1f seconds".format(c.checkSeconds) else ""
-                state.text = c.state.label + pace + (if (c.behind && live) ". Falling behind: use fewer cameras on this phone" else "") +
-                    if (muted) ". Alerts are off in the owner's app" else ""
-                state.setTextColor(ui.color(if (!muted && (!c.behind && live || c.state == CameraState.CONNECTING)) R.color.soft else R.color.bad))
-                c.preview?.let { picture.setImageBitmap(it) }
+                state.setTextColor(ui.color(if (live && !c!!.behind || c?.state == CameraState.CONNECTING) R.color.soft else R.color.bad))
             }
         }
     }
 
-    /** What still stands between this phone and a whole night of watching. */
+    /** What only a person at the phone can do. Each card goes away when it is done. */
     @SuppressLint("BatteryLife") // this app is exactly the case the exemption is for: a dedicated safety phone
-    fun phoneFixes(): List<Triple<String, String, () -> Unit>> = buildList {
-        if (!getSystemService(PowerManager::class.java).isIgnoringBatteryOptimizations(packageName)) {
-            add(Triple("Android may stop WatchDog at night to save battery.", "Let WatchDog run all night") {
-                startActivity(Intent(ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.parse("package:$packageName")))
-            })
-        }
-        if (Build.VERSION.SDK_INT >= 33 && !has(Manifest.permission.POST_NOTIFICATIONS)) {
-            add(Triple("Notifications are off, so alerts do not show on this phone.", "Allow notifications") { permission(Manifest.permission.POST_NOTIFICATIONS) {} })
-        }
-        if (settings.usesPhoneCamera && !has(Manifest.permission.CAMERA)) {
-            add(Triple("WatchDog may not use this phone's camera yet.", "Allow the camera") { permission(Manifest.permission.CAMERA) { reload() } })
+    private fun todoCards(needs: List<String>, noWifi: Boolean): List<View> = buildList {
+        if (noWifi) add(ui.card(ui.heading("No Wi-Fi"), ui.text("This phone has no network. Choose the Wi-Fi of the cameras."), ui.button("Choose the Wi-Fi", main = true) { startActivity(Intent(ACTION_WIFI_SETTINGS)) }))
+        if ("battery" in needs) add(ui.card(ui.heading("Needed once"), ui.text("Android may stop WatchDog at night to save battery."), ui.button("Let WatchDog run all night", main = true) {
+            startActivity(Intent(ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.parse("package:$packageName")))
+        }))
+        if ("notifications" in needs) add(ui.card(ui.heading("Needed once"), ui.text("Alerts can not show on this phone yet."), ui.button("Allow notifications", main = true) { permission(Manifest.permission.POST_NOTIFICATIONS) {} }))
+        if ("camera" in needs) add(ui.card(ui.heading("Needed once"), ui.text("The owner wants to use this phone's own camera."), ui.button("Allow the camera", main = true) { permission(Manifest.permission.CAMERA) { GuardService.start(this@MainActivity) } }))
+        if (!settings.makerDone && !Lock.possible(this@MainActivity)) {
+            val steps = when (Build.MANUFACTURER.lowercase()) {
+                "realme", "oppo", "oneplus" -> "tap Battery usage, and allow auto launch, foreground activity and background activity."
+                "xiaomi", "redmi", "poco" -> "turn on Autostart, and set Battery saver to No restrictions."
+                "vivo", "iqoo" -> "tap Battery, and allow background power use and Autostart."
+                "samsung" -> "tap Battery and choose Unrestricted. Then add WatchDog to Never sleeping apps in the phone's battery settings."
+                else -> "tap Battery, and choose Unrestricted. If there is an Autostart switch, turn it on."
+            }
+            add(ui.card(
+                ui.heading("Needed once"), ui.text("Open the app settings, $steps"), ui.button("Open the app settings") { appSettings() },
+                ui.text("Then set a screen lock on this phone that only the owner knows, so nobody can close or remove WatchDog. This page still shows."),
+                ui.button("Both are done") { settings.makerDone = true; refresh() },
+            ))
         }
     }
-
-    private fun has(permission: String) = checkSelfPermission(permission) == PackageManager.PERMISSION_GRANTED
 
     /** Android asks only twice. After that, only its settings page helps. */
-    fun permission(permission: String, then: () -> Unit) {
-        if (has(permission)) return then()
-        val p = getSharedPreferences("asked", MODE_PRIVATE)
+    private fun permission(permission: String, then: () -> Unit) {
+        if (checkSelfPermission(permission) == PackageManager.PERMISSION_GRANTED) return then()
+        val p = storage(this).getSharedPreferences("asked", MODE_PRIVATE)
         if (p.getBoolean(permission, false) && !shouldShowRequestPermissionRationale(permission)) {
             toast("Allow it on this page, under Permissions")
             return appSettings()
@@ -297,7 +358,7 @@ class MainActivity : Activity() {
         requestPermissions(arrayOf(permission), 1)
     }
 
-    fun appSettings() = startActivity(Intent(ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName")))
+    private fun appSettings() = startActivity(Intent(ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName")))
 
     override fun onRequestPermissionsResult(code: Int, permissions: Array<String>, results: IntArray) {
         val then = afterPermission
@@ -306,68 +367,12 @@ class MainActivity : Activity() {
         refresh()
     }
 
-    fun toggleLoadTest() {
-        if (!settings.loadTest && settings.recorders.isEmpty()) return toast("This test needs a recorder or an IP camera.")
-        settings.loadTest = !settings.loadTest
-        settings.on = settings.loadTest
-        if (settings.on) GuardService.start(this, reload = true) else GuardService.stop(this)
-        tab(0)
-    }
-
-    fun toggle() {
-        if (settings.on) {
-            settings.loadTest = false
-            settings.on = false
-            GuardService.stop(this)
-            return refresh()
-        }
-        settings.missing()?.let { toast(it); return if (settings.cameras.isEmpty()) setup.search() else setup.watchFor() }
-        val go = { settings.on = true; GuardService.start(this); refresh() }
-        if (settings.usesPhoneCamera) permission(Manifest.permission.CAMERA, go) else go()
-    }
-
-    // ---- Tests, reached from Setup ---------------------------------------------------
-
-    fun selfTest(done: (String, Boolean) -> Unit) = background({
-        val image = assets.open("test-tiger.jpg").use { BitmapFactory.decodeStream(it) }.toImage()
-        loadDetector(this, animals = true, people = settings.people).use { d ->
-            d.detect(image)
-            val start = System.nanoTime()
-            var found = emptyList<Detection>()
-            repeat(5) { found = d.detect(image) }
-            val ms = (System.nanoTime() - start) / 5_000_000
-            val best = found.filter { it.species == "tiger" }.maxOfOrNull { it.confidence } ?: 0f
-            // The worst case, with movement on every camera. Quiet cameras hardly use the detector.
-            val n = maxOf(1, settings.cameras.size)
-            val speed = "With movement on ${if (n == 1) "the camera" else "all $n cameras"} at once, each is checked every %.1f seconds."
-                .format(maxOf(1 / 3.0, n * (ms + 15) / 1000.0))
-            if (best >= 0.45f) "Passed. Tiger found, ${(best * 100).toInt()}% sure, $ms ms per check. $speed" to true
-            else "Failed: the tiger was not found ($ms ms per check). Please send a screenshot of this." to false
-        }
-    }) { r -> r.getOrElse { "Failed: ${it.javaClass.simpleName} ${it.message.orEmpty().take(120)}" to false }.let { (text, good) -> done(text, good) } }
-
-    /** A real message to the owner, marked as a test. */
-    fun testAlert(done: (String, Boolean) -> Unit) = background({
-        val image = assets.open("test-tiger.jpg").use { BitmapFactory.decodeStream(it) }.toImage()
-        val dir = File(cacheDir, "test-alert").apply { deleteRecursively() }
-        val up = Uplink(dir, settings::server, BuildConfig.VERSION_NAME, onNews = settings::news)
-        val camera = settings.cameras.first()
-        up.queueAlert(camera.id, Alert(camera.name, "tiger", "", 0.9f, Detection("tiger", 0.9f, 0f, 0f, 1f, 1f), now()), listOf(image.toJpeg(960)), test = true)
-        val sent = up.drain() && up.state == SendState.OK
-        dir.deleteRecursively()
-        if (sent) "Sent. The owner's app shows it as a test." to true else "Not sent: " + when (up.state) {
-            SendState.KEY_REFUSED -> "this phone is no longer linked. Link it again."
-            SendState.UNREACHABLE -> "the server does not answer. Check the internet."
-            else -> "the server had a problem. Try again in a minute."
-        } to false
-    }) { r -> r.getOrElse { "Not sent: ${it.javaClass.simpleName}" to false }.let { (text, good) -> done(text, good) } }
-
     // ---- Alerts --------------------------------------------------------------------
 
     private fun alertsPage() {
         val list = ui.column(pad = 16)
         var shownId = -1L
-        page(list, withTabs = true, refresh = {
+        page(list, refresh = {
             if (shownId != Status.lastAlert) {
                 shownId = Status.lastAlert
                 list.removeAllViews()

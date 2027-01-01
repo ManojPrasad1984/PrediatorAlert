@@ -60,6 +60,8 @@ class RtspSource(context: Context, id: String, name: String, private val url: St
                 if (!stopped) Log.w(TAG, "$name: connection ended (${e.javaClass.simpleName})")
             } catch (e: RuntimeException) { // the decoder: too many videos at once, or a broken one
                 Log.w(TAG, "$name: decoder ${e.javaClass.simpleName}")
+            } catch (_: InterruptedException) { // stopped while it was starting
+                return
             } finally {
                 client?.close()
                 client = null
@@ -77,7 +79,7 @@ class RtspSource(context: Context, id: String, name: String, private val url: St
         private val handler = Handler(graphics.looper)
         private val frames: GlFrameReader = try {
             onGraphics { GlFrameReader(handler, maxWidth) { publish(it, now()) } }
-        } catch (e: RuntimeException) {
+        } catch (e: Exception) {
             graphics.quitSafely()
             throw e
         }

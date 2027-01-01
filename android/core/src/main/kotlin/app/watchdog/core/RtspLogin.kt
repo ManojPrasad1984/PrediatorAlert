@@ -96,9 +96,8 @@ class LoginGuard(private val refused: MutableSet<String>, private val save: (Set
 
     /** Only after the person asks for another try, for example after an account was unlocked. */
     @Synchronized
-    fun forget() {
-        refused.clear()
-        save(emptySet())
+    fun forget(url: String) {
+        if (refused.remove(fingerprint(url))) save(refused.toSet())
     }
 
     /** Same recorder, user and password on another channel is the same login. */

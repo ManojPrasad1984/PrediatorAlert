@@ -30,6 +30,7 @@ tasks.test {
     environment("WATCHDOG_PARITY_DIR", System.getenv("WATCHDOG_PARITY_DIR") ?: "")
     environment("WATCHDOG_SERVER_TEST", System.getenv("WATCHDOG_SERVER_TEST") ?: "")
     environment("WATCHDOG_RTSP_TEST", System.getenv("WATCHDOG_RTSP_TEST") ?: "")
+    environment("WATCHDOG_BROWSER_LOGIN", System.getenv("WATCHDOG_BROWSER_LOGIN") ?: "")
     environment("WATCHDOG_FIND_TEST", System.getenv("WATCHDOG_FIND_TEST") ?: "")
     testLogging { showStandardStreams = true; events("failed", "skipped") }
 }

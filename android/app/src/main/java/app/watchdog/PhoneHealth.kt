@@ -3,9 +3,13 @@ package app.watchdog
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
+import android.net.wifi.WifiManager
 import android.os.BatteryManager
 import android.os.Build
 import android.os.PowerManager
+import app.watchdog.core.PhoneFacts
 
 data class PhoneStatus(val percent: Int, val plugged: Boolean, val temperature: Float, val throttled: Int)
 
@@ -29,17 +33,16 @@ fun picturesPerSecond(s: PhoneStatus) = when {
     else -> 3.0
 }
 
-/** Turns changes in the phone's condition into messages, one per incident. */
-class PhoneWatch(private val send: (String) -> Unit) {
-    private val told = HashSet<String>()
 
-    fun check(s: PhoneStatus) {
-        report("power", !s.plugged, s.plugged, "The phone has no power from its charger. Battery ${s.percent}%. Please check the charger.", "The phone is charging again.")
-        report("low", !s.plugged && s.percent <= 20, s.plugged, "The phone's battery is at ${s.percent}%. WatchDog stops when it is empty.", null)
-        report("hot", s.temperature >= 46, s.temperature < 42, "The phone is hot (${s.temperature.toInt()} °C). Please move it to a cooler place with moving air.", null)
-    }
-
-    private fun report(key: String, bad: Boolean, over: Boolean, text: String, end: String?) {
-        if (bad) { if (told.add(key)) send(text) } else if (over && told.remove(key) && end != null) send(end)
-    }
+/** What the owner is told about the phone itself. */
+fun phoneFacts(context: Context, s: PhoneStatus = phoneStatus(context)): PhoneFacts {
+    val network = context.getSystemService(ConnectivityManager::class.java)
+    val kind = network.activeNetwork?.let(network::getNetworkCapabilities)
+    val wifi = context.applicationContext.getSystemService(WifiManager::class.java)
+    @Suppress("DEPRECATION") // the replacement needs a callback and gives the same number
+    val dbm = wifi.connectionInfo?.rssi?.takeIf { it in -126..-1 && kind?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true }
+    return PhoneFacts(
+        s.percent, s.plugged, s.temperature, dbm, kind?.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) == true,
+        storage(context).filesDir.usableSpace / 1_000_000,
+    )
 }

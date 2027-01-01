@@ -97,6 +97,7 @@ class YoloModel(
     private val inputName: String
     private val species: Array<String?> // by class number
     val inputSize: Int
+    val finds: Set<String> = classMap.values.toSet()
 
     init {
         session = OrtSession.SessionOptions().use { opts ->
@@ -183,9 +184,12 @@ class YoloModel(
 class Detector(private val models: List<YoloModel>) : AutoCloseable {
     private val box = Letterbox(models.first().inputSize)
 
-    fun detect(img: RgbaImage): List<Detection> {
+    /** [animals], [people]: what this camera is for. A model that is not needed does not run. */
+    fun detect(img: RgbaImage, animals: Boolean = true, people: Boolean = true): List<Detection> {
+        val needed = models.filter { if (it.finds == setOf("person")) people else animals }
+        if (needed.isEmpty()) return emptyList()
         box.load(img)
-        return models.flatMap { it.detect(box, img.width, img.height) }
+        return needed.flatMap { it.detect(box, img.width, img.height) }
     }
 
     override fun close() = models.forEach { it.close() }

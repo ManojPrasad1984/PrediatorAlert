@@ -9,7 +9,7 @@ data class SavedAlert(val id: Long, val camera: String, val species: String, val
 
 /** Alerts kept on the phone, so nothing depends on the server. */
 class AlertLog(context: Context) {
-    private val dir = File(context.filesDir, "alerts").apply { mkdirs() }
+    private val dir = File(storage(context).filesDir, "alerts").apply { mkdirs() }
 
     fun save(id: Long, a: Alert, photo: ByteArray) {
         File(dir, "$id.jpg").writeBytes(photo)

@@ -105,6 +105,9 @@ data class ZoneAlert(
     val urgent: Boolean = false,
 )
 
+/** Perhaps a person in a zone, too unsure for an alert. Worth a question to a bigger model, where the owner allows it. */
+data class Doubt(val zone: Zone, val detection: Detection, val time: Double)
+
 /**
  * The theft rules of one camera. Call [update] after every look of the detector, also when it
  * found nothing. It says what was seen, never that somebody is a thief.
@@ -151,6 +154,36 @@ class ZoneWatcher(
     private val quietUntil = HashMap<String, Double>()
     private val urgentAt = HashMap<String, Double>()
 
+    /** From the last [update]. Nothing is lost when nobody looks at them. */
+    var doubts: List<Doubt> = emptyList(); private set
+    private class Hint(var box: Box) { val times = ArrayDeque<Double>() }
+    private val hints = HashMap<String, MutableList<Hint>>()
+    private val asked = mutableListOf<Triple<String, Box, Double>>()
+
+    /**
+     * Seen faintly three times within 12 seconds at about the same place, with no clear person in the zone.
+     * At most one question per zone in 5 minutes, and a bush that looks like a person is asked about once in 6 hours.
+     */
+    private fun doubt(z: Zone, faint: List<Pair<Detection, Box>>, clearPerson: Boolean, now: Double): Doubt? {
+        val list = hints.getOrPut(z.id) { mutableListOf() }
+        for (h in list) while (h.times.isNotEmpty() && now - h.times.first() > GAP) h.times.removeFirst()
+        list.removeAll { it.times.isEmpty() }
+        asked.removeAll { now - it.third > 6 * 3600 }
+        if (clearPerson) return null
+        var out: Doubt? = null
+        for ((d, b) in faint) {
+            if (!inZone(z, b)) continue
+            val h = list.firstOrNull { abs(it.box.cx - b.cx) < b.height && abs(it.box.cy - b.cy) < b.height } ?: Hint(b).also { list += it }
+            h.box = b
+            h.times.addLast(now)
+            if (out != null || h.times.size < 3) continue
+            if (asked.any { (id, place, t) -> id == z.id && (now - t < 300 || place.iou(b) > 0.5f) }) continue
+            asked += Triple(z.id, b, now)
+            out = Doubt(z, d, now)
+        }
+        return out
+    }
+
     fun armed(now: Double) = zones.any { it.armed(now, zoneId()) }
 
     /** What to ask of the detector; nothing when no zone is armed. */
@@ -168,6 +201,8 @@ class ZoneWatcher(
         val people = found.filter { it.species == PERSON && it.confidence >= threshold }.map { it to box(it) }
         val vehicles = found.filter { it.species == VEHICLE && it.confidence >= VEHICLE_SURE }.map { it to box(it) }
 
+        val faint = found.filter { it.species == PERSON && it.confidence < threshold }.map { it to box(it) }
+        val open = mutableListOf<Doubt>()
         val matched = follow(people.map { it.second }, now)
         for (z in zones) {
             if (!z.armed(now, zoneId())) {
@@ -180,9 +215,11 @@ class ZoneWatcher(
                 continue
             }
             val inside = people.indices.filter { inZone(z, people[it].second) }
+            if (clear) doubt(z, faint, inside.isNotEmpty() || now < (quietUntil[z.id] ?: 0.0), now)?.let { open += it }
             for (i in inside) see(z, matched[i], people[i].first, now)
             for (i in inside) judge(z, matched[i], people[i].first, inside.map { matched[it] }, now)?.let { alerts += it }
         }
+        doubts = open
         return alerts
     }
 

@@ -169,7 +169,7 @@ class YoloModel(
             return keep
         }
 
-        private fun overlap(a: Detection, b: Detection): Float {
+        internal fun overlap(a: Detection, b: Detection): Float {
             val w = min(a.x2, b.x2) - max(a.x1, b.x1)
             val h = min(a.y2, b.y2) - max(a.y1, b.y1)
             if (w <= 0 || h <= 0) return 0f

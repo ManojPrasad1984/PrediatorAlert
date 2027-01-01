@@ -108,6 +108,22 @@ class ZonesTest {
         assertEquals(listOf(false), run(.2f).map { it.urgent })
     }
 
+    @Test fun `a faint person is a question, never an alert, and the same bush is asked about once`() {
+        val w = watcher(yard())
+        var asked = 0
+        for (t in 0..3000) {
+            assertEquals(0, w.see(night + t, person(.7f, .8f, .2f)).size)
+            asked += w.doubts.size
+            if (t < 2) assertEquals(0, asked)
+        }
+        assertEquals(1, asked)
+        // Somewhere else in the yard later, but not outside it, not once only, and not beside a clear person.
+        fun ask(from: Int, vararg d: Detection) = (0..9).sumOf { w.see(night + from + it, *d); w.doubts.size }
+        assertEquals(1, ask(3100, person(.9f, .9f, .2f)))
+        assertEquals(0, ask(3600, person(.2f, .9f, .2f)))
+        assertEquals(0, ask(4100, person(.6f, .6f, .2f), person(.8f, .9f)))
+    }
+
     @Test fun `standing beside an upright tank counts as being at it`() {
         val tank = Zone("t", "the diesel tank", Watch.STAY, rect(.5f, .6f, .6f, .7f), seconds = 5.0)
         assertEquals(1, watcher(tank).let { w -> (0..8).sumOf { w.see(night + it, person(.55f, .8f, h = .3f)).size } })

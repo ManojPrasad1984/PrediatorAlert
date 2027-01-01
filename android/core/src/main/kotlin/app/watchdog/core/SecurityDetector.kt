@@ -44,7 +44,11 @@ class SecurityDetector(
         if (!due && first.none { it.species == ZoneWatcher.PERSON }) return first.filter { it.confidence >= SCOUT_VEHICLE }
         secondLooks++
         if (vehicles) lastVehicleLook[camera] = now
-        return judge(img)
+        val second = judge(img)
+        // A person only the first step suspects stays in the list as doubtful, below every alert threshold.
+        return second + first.filter { f ->
+            f.species == ZoneWatcher.PERSON && second.none { it.species == f.species && YoloModel.overlap(it, f) >= 0.4f }
+        }.map { it.copy(confidence = minOf(it.confidence, DOUBTFUL)) }
     }
 
     /** First step alone: everything it suspects. */
@@ -81,7 +85,7 @@ class SecurityDetector(
             val (cls, best) = best(p, i * 91, 91)
             val name = COCO91[cls] ?: continue
             val sure = 1 / (1 + exp(-best))
-            if (sure < if (name == ZoneWatcher.PERSON) 0.25f else 0.2f) continue
+            if (sure < if (name == ZoneWatcher.PERSON) SUSPECT else 0.2f) continue
             found += box(
                 name, sure, boxes[i * 4] * img.width, boxes[i * 4 + 1] * img.height,
                 boxes[i * 4 + 2] * img.width / 2, boxes[i * 4 + 3] * img.height / 2, img,
@@ -168,6 +172,7 @@ class SecurityDetector(
 
     private companion object {
         const val SUSPECT = 0.15f
+        const val DOUBTFUL = 0.29f
         const val SCOUT_VEHICLE = 0.25f
         const val VEHICLE_SECONDS = 10.0
         val MEAN = floatArrayOf(.485f, .456f, .406f)

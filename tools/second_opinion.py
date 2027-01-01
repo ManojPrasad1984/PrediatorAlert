@@ -102,9 +102,11 @@ def main():
         try:
             got[c["id"]] = gemini(a.model, pictures(c))
         except urllib.error.HTTPError as e:
-            print(c["id"], e.code, e.read()[:200].decode(errors="replace"))
-            if e.code in (400, 401, 403, 404, 429):
+            print(c["id"], e.code, flush=True)
+            if e.code in (400, 401, 403, 404):
+                print(e.read()[:300].decode(errors="replace"))
                 break
+            time.sleep(25)  # too many questions this minute, or the service is busy: this one stays open for the next run
         except (KeyError, ValueError, OSError) as e:  # an odd answer or a lost line: this one stays open
             print(c["id"], type(e).__name__)
         store.write_text(json.dumps(got))

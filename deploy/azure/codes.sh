@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Connects the senders of the security codes to the owner app. Run it in Azure Cloud Shell, after ownerapp.sh.
 # It asks for each key and hides what is typed. The keys go into the app's secrets on Azure and nowhere else.
-# Not needed if you type the keys in the app instead (Business, Settings): what is saved there goes first.
+# Not needed if you type the keys in the app instead (admin page, Settings): what is saved there goes first.
 # Leave an answer empty to keep what is there. Run it again any time.
 set -euo pipefail
 G=(-n "${APP:-watchdog-app}" -g "${RESOURCE_GROUP:-predatoralert-rg}")

@@ -39,11 +39,8 @@ class Desk:
 
     # ---------------------------------------------------------------- who may come in
     def enter(self, account_id: str, sid: str, change: bool = False) -> None:
-        """For us only, and never with a password alone. Changes want the codes from the last ten minutes."""
-        account = self._staff(account_id)
-        live = self.codes.live()
-        if not account.get("totp") and not live["email"] and not (live["phone"] and account.get("phone_ok")):
-            raise Problem("This area needs a second sign-in step. Switch it on first, it is free.", 403, need="two_step")
+        """For the admin only. Changes want a code from the authenticator app in the last ten minutes."""
+        self._admin(account_id)
         if change:
             self.fresh(account_id, sid)
         else:
@@ -88,10 +85,12 @@ class Desk:
 
     def _customers(self) -> list[tuple[str, dict]]:
         pairs = [(e["account"], self.store.get(acct(e["account"]), "account")) for e in self.store.list("email", "email", limit=5000)]
-        return [(i, a) for i, a in pairs if a and not a.get("staff")]
+        return [(i, a) for i, a in pairs if a]
 
     def _worth(self, account: dict, now: float) -> float:
         """What this customer pays a month. 0 in the trial, when paused and when payment is overdue."""
+        if account.get("free"):
+            return 0
         bill = self.billing(account, now)
         pays = not account["trial"] if bill["state"] == "test" else bill["state"] in ("paid", "soon", "due") and not bill.get("trial")
         return self._plan(account)["price"] if pays and not account.get("suspended") else 0
@@ -116,7 +115,7 @@ class Desk:
             problems = [p for d in phones for p in d.get("problems", [])]
             seen = max([s.get("seen", s["ts"]) for s in self.store.list(acct(i), "session", limit=50)] + [a["created"]])
             out.append({
-                "id": i, "name": a["name"], "email": a["email"], "plan": a["plan"], "trial": a["trial"], "created": a["created"], "suspended": bool(a.get("suspended")),
+                "id": i, "name": a["name"], "email": a["email"], "plan": a["plan"], "trial": a["trial"], "created": a["created"], "suspended": bool(a.get("suspended")), "free": bool(a.get("free")),
                 "billing": self.billing(a, now), "sites": len(sites), "cameras": self._active_cameras(sites), "phones": len(phones), "silent": silent,
                 "bad": sum(p["level"] == "bad" for p in problems), "warn": sum(p["level"] == "warn" for p in problems), "seen": seen,
                 "alerts": month.get(i, {}).get("alerts", 0), "false": month.get(i, {}).get("false", 0), "unanswered": month.get(i, {}).get("unanswered", 0),
@@ -138,7 +137,7 @@ class Desk:
 
     def _customer(self, customer_id: str) -> dict:
         a = self.store.get(acct(customer_id), "account") if re.fullmatch(r"[0-9a-f]{16}", customer_id, re.ASCII) else None
-        if not a or a.get("staff"):
+        if not a or a.get("admin"):
             raise NotFound
         return a
 

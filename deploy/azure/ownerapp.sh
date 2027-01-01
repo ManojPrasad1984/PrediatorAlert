@@ -3,6 +3,7 @@
 #   - Container Apps (sleeps when unused), in the existing environment
 #   - its own container in the existing free-tier Cosmos DB database (it shares that throughput)
 #   - a small job, every ten minutes, that wakes the app, so that it notices a site phone that went silent
+# NEW_CODE=1 makes a new setup code: it opens a new admin account in place of a lost one. Customers and settings stay.
 # Run it in Azure Cloud Shell. Running it again updates the app and keeps all data and the setup code.
 set -euo pipefail
 
@@ -12,7 +13,8 @@ APP="${APP:-watchdog-app}"
 JOB="${JOB:-watchdog-wake}"
 IMAGE="${IMAGE:-ghcr.io/manojprasad1984/predatoralert:ownerapp}"
 SITE_APP_URL="${SITE_APP_URL:-}"      # download link of the site phone app, shown to owners
-SIGNUP_CODE="${SIGNUP_CODE:-}"        # opens our own first account, once; made up on the first run
+SIGNUP_CODE="${SIGNUP_CODE:-}"        # opens the admin account, once; made up on the first run
+[ -z "${NEW_CODE:-}" ] || SIGNUP_CODE="watchdog-$(head -c 9 /dev/urandom | od -An -tx1 | tr -d ' \n')"
 
 say() { printf '\n== %s\n' "$*"; }
 G=(-g "$RESOURCE_GROUP")
@@ -84,6 +86,11 @@ say "Waiting for the app to answer"
 curl -fsS --retry 12 --retry-delay 5 --retry-all-errors --max-time 60 "$URL/healthz" && echo
 echo
 echo "Owner app       : $URL"
-echo "Setup code      : $SIGNUP_CODE"
-echo "Open your own account with the setup code first. It works once. Customers get a personal link: Business, Customers."
-echo "Email, Telegram, paid providers, plans and prices: open Business, Settings in the app. No command is needed for them."
+echo "Admin page      : $URL/admin"
+if curl -fsS --max-time 60 "$URL/api/config" | grep -q '"admin_setup":false'; then
+  echo "Your admin account is set up already. Password and authenticator both lost? Run this again with NEW_CODE=1 in front."
+else
+  echo "Setup code      : $SIGNUP_CODE"
+  echo "Open the admin page and set up your admin account with this code. It works once. Customers get a personal link from there."
+fi
+echo "Email, Telegram, paid providers, plans and prices: open Settings on the admin page. No command is needed for them."

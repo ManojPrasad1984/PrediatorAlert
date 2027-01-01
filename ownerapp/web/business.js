@@ -1,16 +1,18 @@
 'use strict'
-// Our own area: reports, customers, app health and settings. Loaded only for our account; the server checks every call again.
+// The admin's page: sign-in, profile, reports, customers, app health and settings. Loaded only at /admin; the server checks every call.
 window.Business = t => {
-const { h, raw, $, get, post, call, ask, sheet, closeSheet, field, val, toast, n1, rupees, ago, clock, dayOf, ACTIONS, draw } = t
-const TABS = [['overview', 'Overview'], ['customers', 'Customers'], ['health', 'App health'], ['settings', 'Settings']]
+const { h, raw, $, get, post, call, ask, sheet, closeSheet, field, val, toast, n1, rupees, ago, clock, dayOf, ACTIONS, draw, forms, route, scan, refresh, face, saveCode } = t
+const NAV = [['overview', 'Overview', 'biz'], ['customers', 'Customers', 'people'], ['health', 'App health', 'check'], ['settings', 'Settings', 'gear']]
 const LOAD = { overview: () => get('/business/report?days=' + days), customers: () => get('/business/customers'), health: () => get('/business/logs'), settings: () => get('/business') }
-let tab = 'overview', days = 30, metric = 'alerts', search = '', show = 'all', data = {}, busy = '', problem = null, loadedAt = {}
+let made, tab = 'overview', days = 30, metric = 'alerts', search = '', show = 'all', data = {}, busy = '', problem = null, loadedAt = {}
 
 async function load(what = tab, force) {
   if (busy === what || problem && !force) return
   busy = what; problem = null
   try { data[what] = await LOAD[what](); loadedAt[what] = Date.now() } catch (e) { problem = e }
-  busy = ''; draw()
+  busy = ''
+  if (problem?.status === 401) { const e = problem; problem = null; data = {}; return ACTIONS['admin-out'](e) }
+  draw()
 }
 const plan = id => t.plans().find(p => p.id === id)?.name || id
 const date = ts => new Date(ts * 1000).toLocaleDateString('en-IN', { day: 'numeric', month: 'short', year: 'numeric' })
@@ -64,7 +66,7 @@ const PAGES = {
     const list = r.customers.map(c => ({ ...c, state: state(c) })), kinds = { all: ['All', () => 1], help: ['Needs help', c => c.silent || c.bad], trial: ['Trial', c => c.trial], unpaid: ['Not paid', c => ['due', 'over'].includes(c.billing.state)], paused: ['Paused', c => c.suspended] }
     return h`<div class="row" style="margin-bottom:14px"><label style="flex:1 1 240px"><span class="soft small">Find a customer</span><input type="search" id="biz-search" data-key="biz-search" value="${search}" placeholder="Name or email" autocomplete="off"></label><button class="btn" data-do="invite" data-key="biz-invite" style="align-self:end">Invite a customer</button></div>
       ${chips('Show', 'biz-show', show, Object.entries(kinds).map(([k, [name, is]]) => [k, `${name} ${list.filter(is).length}`]))}
-      <ul class="list" id="biz-list" style="margin-top:14px">${list.filter(kinds[show][1]).map(c => h`<li data-find="${`${c.name} ${c.email}`.toLowerCase()}" ${`${c.name} ${c.email}`.toLowerCase().includes(search.toLowerCase()) ? '' : raw('hidden')}><button class="item who" data-do="biz-customer" data-id="${c.id}" data-key="c-${c.id}"><div><h3>${c.name}</h3><p class="small soft">${c.email}</p></div><p class="small">${plan(c.plan)}${c.trial ? ', trial' : ''}<br><span class="soft">${n1(c.cameras, 'camera')}, ${n1(c.phones, 'phone')}, ${n1(c.alerts, 'alert')}</span></p><p class="small soft">Here ${ago(c.seen)}</p><span class="badge ${c.state[1]}">${c.state[0]}</span></button></li>`)}</ul>
+      <ul class="list" id="biz-list" style="margin-top:14px">${list.filter(kinds[show][1]).map(c => h`<li data-find="${`${c.name} ${c.email}`.toLowerCase()}" ${`${c.name} ${c.email}`.toLowerCase().includes(search.toLowerCase()) ? '' : raw('hidden')}><button class="item who" data-do="biz-customer" data-id="${c.id}" data-key="c-${c.id}"><div><h3>${c.name}</h3><p class="small soft">${c.email}</p></div><p class="small">${plan(c.plan)}${c.free ? ', yours' : c.trial ? ', trial' : ''}<br><span class="soft">${n1(c.cameras, 'camera')}, ${n1(c.phones, 'phone')}, ${n1(c.alerts, 'alert')}</span></p><p class="small soft">Here ${ago(c.seen)}</p><span class="badge ${c.state[1]}">${c.state[0]}</span></button></li>`)}</ul>
       ${list.length ? '' : h`<div class="empty"><h3>No customers yet</h3><p class="soft">Invite the first one. Each gets a personal link.</p></div>`}<p class="small soft" style="margin-top:16px">Alerts are of the last 30 days. Camera photos, mobile numbers and the people they alert stay private to the customer. ${h`<button class="link" data-do="invites">See invitations</button>`}</p>`
   },
 
@@ -96,12 +98,80 @@ const PAGES = {
 const state = c => c.suspended ? ['Paused', ''] : c.silent ? ['Phone silent', 'fire'] : c.bad ? ['Needs help', 'fire'] : c.billing.state === 'over' || c.billing.state === 'due' ? ['Not paid', 'fire'] : !c.phones ? ['Setting up', ''] : c.warn ? ['Early warning', ''] : ['Fine', 'good']
 
 function page() {
+  if (route() === 'profile') return profile()
+  const now = NAV.some(n => n[0] === route()) ? route() : 'overview'
+  if (now !== tab) { tab = now; problem = null }
   if (!data[tab] && !problem || Date.now() - (loadedAt[tab] || 0) > 60000) load()
-  const head = h`<div class="title"><div><h1>Your business</h1></div></div>${chips('Part', 'biz-tab', tab, TABS)}`
-  if (problem?.need === 'two_step') return h`<div class="band">${head}<div class="empty" style="margin-top:20px"><h3>First protect your own account</h3><p class="soft">This area controls every customer, so a password alone is not enough. Switch on the second sign-in step. It is free and takes two minutes.</p><button class="btn" data-do="biz-two" data-key="biz-two">Switch it on</button></div></div>`
-  if (problem) return h`<div class="band">${head}<div class="empty" style="margin-top:20px"><h3>Locked</h3><p class="soft">${problem.message}</p><button class="btn" data-do="biz-reload" data-key="biz-reload">Open</button></div></div>`
-  return h`<div class="band biz">${head}<div style="margin-top:22px">${data[tab] ? PAGES[tab](data[tab]) : h`<p class="soft" style="padding:60px 0">Loading…</p>`}</div></div>`
+  const head = h`<div class="title"><div><h1>${NAV.find(n => n[0] === tab)[1]}</h1></div></div>`
+  if (problem) return h`<div class="band">${head}<div class="empty"><h3>Locked</h3><p class="soft">${problem.message}</p><button class="btn" data-do="biz-reload" data-key="biz-reload">Open</button></div></div>`
+  return h`<div class="band biz">${head}${data[tab] ? PAGES[tab](data[tab]) : h`<p class="soft" style="padding:60px 0">Loading…</p>`}</div>`
 }
+
+// ------------------------------------------------------------ the admin account
+function profile() {
+  const { account: a, sessions } = t.S()
+  return h`<div class="band"><div class="whoami">${face(a.name, 1)}<div><h1>${a.name}</h1><p class="soft">Super admin since ${date(a.created)}. This account has no sites and no cameras.</p></div><button class="btn quiet" data-do="admin-logout" data-key="admin-logout">Sign out</button></div>
+    ${window.DEMO ? h`<p class="note" style="margin-bottom:28px"><b>Demo.</b> <button class="link" style="padding:0;min-height:0" data-do="demo-admin">Back to the owner app</button></p>` : ''}
+    <section class="set"><h2>Where tests and security notes go</h2>${line('Email and mobile', `${[a.email, a.phone].filter(Boolean).join(', ') || 'None yet'}. You don't sign in with them.`, btn('admin-edit', 'Change'))}</section>
+    <section class="set"><h2>Security</h2>
+      ${line('Password', 'At least 12 characters, and used nowhere else.', btn('admin-password', 'Change'))}
+      ${line('Authenticator app', 'Always on for this account. Change it here before you give away your old mobile.', btn('admin-authenticator', 'Move to a new mobile'))}
+      ${line('Recovery code', 'Gets you back in when you lose the password or the authenticator. Keep it on paper.', btn('admin-recovery', 'Make a new one'))}</section>
+    <section><h2>Signed-in devices</h2><ul class="told" style="margin-top:10px">${sessions.map(x => h`<li style="align-items:center"><span><b>${x.device}</b><br><span class="small soft">${x.this ? 'This device' : `Last used ${ago(x.seen)}`}, signed in ${dayOf(x.since)}</span></span>${x.this ? '' : btn('admin-end', 'Sign out', x.id)}</li>`)}</ul><p class="small soft">You are signed out everywhere 12 hours after signing in.</p></section></div>`
+}
+const keyText = k => h`<p class="small">On this same mobile? Copy this key into the authenticator app instead:</p><p class="small" style="user-select:all;overflow-wrap:anywhere"><b>${k.match(/.{1,4}/g).join(' ')}</b></p>`
+const scanKey = r => scan('lock', 'an authenticator app', `Such as Google Authenticator, on your own mobile. Not with the ${t.C().product} site app.`, r.qr, 'QR code for the authenticator app', keyText(r.secret))
+const F = {
+  user: () => field('username', 'User name', 'required maxlength="40" autocomplete="username" autocapitalize="none" spellcheck="false"'),
+  pass: (label = 'Password', is = 'current-password', hint = '') => field('password', label, `type="password" required maxlength="200" autocomplete="${is}"`, hint),
+  code: (hint = 'From your authenticator app.') => field('code', '6-digit code', 'class="digits" inputmode="numeric" autocomplete="one-time-code" required maxlength="8"', hint),
+  recovery: () => field('recovery', 'Recovery code', 'required maxlength="30" autocomplete="off" autocapitalize="characters" placeholder="ABCD-EFGH-JKLM-NPQR"'),
+}
+/** The admin's own sign-in page. A step that needs the authenticator keeps what was typed until the code is there. */
+function door(mode, note = '', got = null, typed = null) {
+  const C = t.C()
+  mode = typeof mode === 'string' ? mode : C.admin_setup ? 'setup' : 'login'
+  const twice = (path, second) => async v => { door(mode, '', await post(path, v), v) }
+  const finish = path => v => post(path, { ...typed, secret: got.secret, [mode === 'setup' ? 'otp' : 'code']: v.code })
+  const M = got ? ['Connect your authenticator app', h`${scanKey(got)}${F.code('The one it shows now.')}`, 'Finish', finish(mode === 'setup' ? '/admin/create' : '/admin/new-phone')] : {
+    login: ['Admin sign-in', h`${F.user()}${F.pass()}${F.code()}`, 'Sign in', v => post('/admin/login', v)],
+    setup: ['Set up your admin account', h`<p class="soft">For running the business only. Your own sites stay in your normal account.</p>${field('code', 'Setup code', 'required maxlength="100" autocomplete="off" autocapitalize="none"', 'The Azure setup printed it. It opens the admin account once.')}${field('username', 'Choose a user name', 'required minlength="3" maxlength="40" pattern="[A-Za-z0-9._\\-]+" autocomplete="username" autocapitalize="none" spellcheck="false"', 'Letters, digits, dots and dashes. Rather not "admin".')}${F.pass('Choose a password', 'new-password', 'At least 12 characters, and used nowhere else.')}`, 'Continue', twice('/admin/begin')],
+    password: ['Forgot the password', h`${F.user()}${F.recovery()}${F.code()}${F.pass('New password', 'new-password', 'At least 12 characters.')}`, 'Set the new password', v => post('/admin/new-password', v)],
+    phone: ['Lost the authenticator app', h`${F.user()}${F.pass()}${F.recovery()}`, 'Continue', twice('/admin/new-phone')],
+  }[mode]
+  document.title = `${C.product} admin`
+  forms.door = async v => {
+    const r = await M[3](v)
+    if (!r) return
+    history.replaceState(null, '', location.pathname + location.search + '#overview')
+    await t.config(); await t.start()
+    if (r.recovery) saveCode(r.recovery, 'It gets you back in when you lose the password or the authenticator app.')
+  }
+  const link = (m, text) => m === mode && !got ? '' : h`<button class="link" data-do="admin-door" data-id="${m}">${text}</button>`
+  $('#app').innerHTML = h`<div class="door"><div class="scene">${t.scene()}<p class="logo"><img src="${t.icon()}" alt="">${C.product}</p><div><h1>Run your business</h1><p style="margin-top:10px;max-width:40ch">Customers, reports, settings. Apart from every customer account.</p></div></div>
+    <div class="form"><div><h2 style="font-size:30px">${M[0]}</h2>${note ? h`<p class="note">${note}</p>` : ''}<form data-form="door">${M[1]}<p class="err" role="alert"></p><button class="btn wide">${M[2]}</button></form>
+    <div class="row" style="gap:0 22px">${C.admin_setup ? link('setup', 'Set up with a setup code') : ''}${link('login', 'Sign in')}${link('password', 'Forgot password')}${link('phone', 'Lost the authenticator')}${window.DEMO ? h`<button class="link" data-do="demo-admin">Back to the owner app</button>` : h`<a class="link" href="/">Customer sign-in</a>`}</div>
+    ${mode === 'password' || mode === 'phone' ? h`<p class="small soft">Lost more than one of them? Run the Azure setup once with NEW_CODE=1 in front. It prints a new setup code for a new admin account. Customers and settings stay.</p>` : ''}</div></div></div>`
+}
+Object.assign(ACTIONS, {
+  'admin-door': d => door(d.id),
+  'admin-out': e => { t.fail(e) },
+  'admin-logout': async () => { await post('/admin/logout'); data = {}; loadedAt = {}; t.leave(); door('login', 'You are signed out.') },
+  'admin-edit': () => { const a = t.S().account; ask('Email and mobile', h`${field('email', 'Email', `type="email" maxlength="200" autocomplete="email" value="${val(a.email)}"`)}${field('phone', 'Mobile number', `type="tel" inputmode="tel" maxlength="25" autocomplete="tel" placeholder="98765 43210" value="${val(a.phone)}"`)}`, 'Save', v => call('PATCH', '/admin/me', { email: v.email, phone: v.phone })) },
+  'admin-password': () => ask('Change password', h`${field('old', 'Present password', 'type="password" required autocomplete="current-password"')}${field('new', 'New password', 'type="password" required minlength="12" autocomplete="new-password"', 'At least 12 characters. Other devices are signed out.')}`, 'Change it', v => post('/admin/password', { old: v.old, new: v.new })),
+  async 'admin-authenticator'() { const r = await post('/admin/authenticator', {}); ask('Move to a new mobile', h`<p>Scan this with the new mobile. The old one stops working for this account as soon as you finish.</p>${scanKey(r)}${F.code('From the new mobile.')}`, 'Finish', v => post('/admin/authenticator', { secret: r.secret, code: v.code })) },
+  'admin-recovery': async () => saveCode((await post('/admin/recovery')).recovery, 'The old code no longer works.'),
+  'admin-end': async d => { await call('DELETE', '/admin/sessions/' + d.id); await refresh(); toast('Signed out.') },
+  invite: () => ask('Invite a customer', h`${field('email', "Customer's email", 'type="email" required maxlength="200" autocomplete="off"', 'The invitation works for this address only.')}${field('note', 'Note for you', 'maxlength="100" autocomplete="off" placeholder="Moharli resort"')}`, 'Make the link', async v => { made = { ...await post('/invites', { email: v.email, note: v.note }), email: v.email } }, { then: () => {
+    const text = `You are invited to ${t.C().product}. Open your personal link within ${made.days} days: ${made.url}`
+    sheet('Send this link', h`<p>For <b>${made.email}</b> only. It opens one account, works once and ends after ${made.days} days.</p><p class="note small" style="user-select:all;overflow-wrap:anywhere" id="invite-url">${made.url}</p><div class="row"><button class="btn" data-do="copy" data-text="${made.url}">Copy link</button><a class="btn quiet" href="https://wa.me/?text=${encodeURIComponent(text)}" target="_blank" rel="noopener">Send by WhatsApp</a></div><p class="small soft">We show the link only now. If it gets lost, invite the customer again and the old link stops working.</p>`)
+  } }),
+  async invites() {
+    const list = (await get('/invites')).invites, say = { open: ['Not used yet', 'fire'], used: ['Account opened', 'good'], cancelled: ['Cancelled', ''], expired: ['Too old', ''] }
+    sheet('Invitations', h`${list.length ? h`<ul class="told">${list.map(i => h`<li style="align-items:center"><span><b>${i.email}</b><br><span class="small soft">${i.note ? i.note + ', ' : ''}${dayOf(i.ts)}</span></span><span class="row" style="justify-content:flex-end"><span class="badge ${say[i.status][1]}">${say[i.status][0]}</span>${i.status === 'open' ? h`<button class="btn small quiet" data-do="cancel-invite" data-id="${i.id}">Cancel</button>` : ''}</span></li>`)}</ul>` : h`<p class="soft">Nobody is invited yet.</p>`}<button class="btn wide" data-do="invite">Invite a customer</button>`)
+  },
+  async 'cancel-invite'(d) { await api.call('DELETE', '/invites/' + d.id); await ACTIONS.invites(); toast('Cancelled. The link no longer works.') },
+})
 
 // ------------------------------------------------------------ dialogs
 function input(f, r) {
@@ -118,12 +188,10 @@ const planFields = p => h`<fieldset class="planedit" data-plan="${p.id || ''}"><
 
 const save = async values => { data.settings = await call('PUT', '/business', { values }); delete data.overview }
 Object.assign(ACTIONS, {
-  'biz-tab': d => { tab = d.id; problem = null; draw() },
   'biz-days': async d => { days = +d.id; await load('overview') },
   'biz-metric': d => { metric = d.id; draw() },
   'biz-show': d => { show = d.id; draw() },
   'biz-reload': () => load(tab, true),
-  'biz-two': () => { problem = null; return ACTIONS['two-on']() },
   async 'biz-group'(d) {
     if (!data.settings) data.settings = await LOAD.settings()
     const r = data.settings, g = r.groups.find(x => x.id === d.id), address = r.addresses[g.id]
@@ -151,7 +219,7 @@ Object.assign(ACTIONS, {
   async 'biz-key-off'() { await post('/business/summary-key', { on: false }); data.settings = await LOAD.settings(); draw(); toast('Switched off. The old key no longer works.') },
   async 'biz-customer'(d) {
     const c = await get('/business/customers/' + d.id), b = c.billing, money = { test: 'Test mode, nothing is charged', paid: b.trial ? `Trial until ${date(b.until)}` : b.until ? `Paid until ${date(b.until)}` : 'Paid', soon: `Ends ${date(b.until)}`, due: `Not paid since ${date(b.until)}`, over: `Not paid since ${date(b.until)}. Calls, SMS and WhatsApp are stopped.` }[b.state]
-    sheet(c.name, h`<p>${c.email}<br><span class="small soft">Customer since ${date(c.created)}, signed in on ${n1(c.signed_in, 'device')}, second step ${c.two_step ? 'on' : 'off'}</span></p>
+    sheet(c.name, h`${c.free ? h`<p class="note small">This is your own customer account. It is free of charge.</p>` : ''}<p>${c.email}<br><span class="small soft">Customer since ${date(c.created)}, signed in on ${n1(c.signed_in, 'device')}, extra sign-in lock ${c.two_step ? 'on' : 'off'}</span></p>
       ${c.suspended ? h`<p class="note fire"><b>Paused</b> since ${date(c.suspended)}. Nobody is alerted at their sites.</p>` : ''}
       <p><b>${plan(c.plan)}${c.trial ? ', trial' : ''}</b><br><span class="small soft">${money}</span></p>
       ${c.sites.map(s => h`<div class="person" style="margin:0"><div><b>${s.name}</b><br><span class="small soft">${s.active} of ${n1(s.cameras, 'camera')} active, ${n1(s.people, 'person', 'people')} to alert</span>${s.phones.map(p => h`<p class="small" style="margin-top:8px">${p.name}${p.model ? `, ${p.model}` : ''}, app ${p.version}<br><span class="${p.silent ? 'err' : 'soft'}">${p.silent ? 'Silent since' : 'Last report'} ${ago(p.last_seen)}</span>${p.problems.map(x => h`<br><span class="${x.level === 'bad' ? 'err' : 'soft'}">${x.text}</span>`)}</p>`)}</div></div>`)}
@@ -180,5 +248,5 @@ const point = e => {
   tip.style.left = Math.min(innerWidth - tip.offsetWidth - 8, Math.max(8, r.left + r.width / 2 - tip.offsetWidth / 2)) + 'px'; tip.style.top = Math.max(8, r.top - tip.offsetHeight - 4) + 'px'
 }
 document.addEventListener('pointermove', point); document.addEventListener('pointerdown', point); document.addEventListener('focusin', point); document.addEventListener('scroll', () => { tip.hidden = true }, true)
-return page
+return { page, door, nav: NAV }
 }

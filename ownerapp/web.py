@@ -23,10 +23,12 @@ from ownerapp import __version__
 from ownerapp.logs import Catcher
 from ownerapp.service import PAUSES, SESSION_SECONDS, TRUST_SECONDS, NotFound, Problem, Service, Worker, headline
 from ownerapp.settings import Settings
+from ownerapp.superadmin import ADMIN_SECONDS
 
 log = logging.getLogger(__name__)
 WEB = Path(__file__).parent / "web"
 COOKIE = "watchdog"
+ADMIN_COOKIE = "watchdog_admin"
 DEVICE_COOKIE = "watchdog_device"  # says that the codes were given on this device before; worth nothing without the password
 MAX_PHOTO_BYTES = 2_000_000
 MAX_BODY = 3 * MAX_PHOTO_BYTES + 100_000
@@ -41,7 +43,6 @@ class Signup(BaseModel):
     password: Text
     name: Short
     phone: Annotated[str, Field(max_length=25)] = ""
-    code: Short = ""
     invite: Annotated[str, Field(max_length=120)] = ""
 
 
@@ -53,6 +54,52 @@ class Login(BaseModel):
 
 class Code(BaseModel):
     code: Short
+
+
+Otp = Annotated[str, Field(max_length=12)]
+Key = Annotated[str, Field(max_length=40)]
+
+
+class AdminNew(BaseModel):
+    code: Short
+    username: Short
+    password: Text
+
+
+class AdminCreate(AdminNew):
+    secret: Key
+    otp: Otp
+
+
+class AdminLogin(BaseModel):
+    username: Short
+    password: Text
+    code: Otp
+
+
+class AdminPassword(BaseModel):
+    username: Short
+    recovery: Short
+    code: Otp
+    password: Text
+
+
+class AdminPhone(BaseModel):
+    username: Short
+    recovery: Short
+    password: Text
+    secret: Key = ""
+    code: Otp = ""
+
+
+class AdminMe(BaseModel):
+    email: Annotated[str, Field(max_length=200)] = ""
+    phone: Annotated[str, Field(max_length=25)] = ""
+
+
+class AdminKey(BaseModel):
+    secret: Key = ""
+    code: Otp = ""
 
 
 class Token(BaseModel):
@@ -115,6 +162,7 @@ class SiteIn(BaseModel):
 class SiteEdit(BaseModel):
     name: Short | None = None
     pause: int | None = None
+    no_zones: bool | None = None
 
 
 Share = Annotated[float, Field(ge=0, le=1, allow_inf_nan=False)]
@@ -459,13 +507,19 @@ def create_app(cfg: Settings | None = None, service: Service | None = None, work
         svc.fresh(*u)
         return u
 
+    def admin(request: Request) -> tuple[str, str]:
+        found = svc.session(request.cookies.get(ADMIN_COOKIE, ""), admin=True)
+        if not found:
+            raise Problem("Please sign in as admin.", 401)
+        return found
+
     def ours(request: Request) -> tuple[str, str]:
-        u = user(request)
+        u = admin(request)
         svc.enter(*u)
         return u
 
     def ours_change(request: Request) -> tuple[str, str]:
-        u = user(request)
+        u = admin(request)
         svc.enter(*u, change=True)
         return u
 
@@ -491,7 +545,7 @@ def create_app(cfg: Settings | None = None, service: Service | None = None, work
     def config() -> dict:
         return {
             "product": cfg.product_name, "plans": [{**p, **svc.price(p)} for p in cfg.plans if not p.get("hidden")], "business": {"name": cfg.business_name, "gstin": cfg.gstin, "gst": cfg.gst_percent},
-            "telegram": svc.bot_name(), "codes_by": cfg.phone_codes if svc.codes.live()["phone"] else "", "invite": bool(cfg.signup_code), "setup": svc.needs_setup(), "pauses": PAUSES, "payments": "razorpay" if svc.paying() else "test", "site_app_url": cfg.site_app_url,
+            "telegram": svc.bot_name(), "codes_by": cfg.phone_codes if svc.codes.live()["phone"] else "", "invite": bool(cfg.signup_code), "admin_setup": svc.needs_setup(), "pauses": PAUSES, "payments": "razorpay" if svc.paying() else "test", "site_app_url": cfg.site_app_url,
             "live": {name: ch.live for name, ch in svc.channels.items()}, "codes": svc.codes.live(), "push_key": svc.pusher.public,
             "app_first": cfg.app_first_seconds, "confirm": cfg.confirm_seconds, "retention": cfg.retention_days,
         }
@@ -499,7 +553,7 @@ def create_app(cfg: Settings | None = None, service: Service | None = None, work
     @app.post("/api/signup")
     def signup(request: Request, b: Signup, ticket: Proof = "") -> JSONResponse:
         limit.check("signup", who(request), 10, 3600)
-        token, known, recovery = svc.signup(b.email, b.password, b.name, b.code, b.invite, agent(request), b.phone, ticket)
+        token, known, recovery = svc.signup(b.email, b.password, b.name, b.invite, agent(request), b.phone, ticket)
         return signed_in(token, known, {"recovery": recovery})
 
     @app.post("/api/invited")
@@ -601,22 +655,90 @@ def create_app(cfg: Settings | None = None, service: Service | None = None, work
         svc.totp_off(u[0], b.password)
         return {"ok": True}
 
-    @app.post("/api/staff")
-    def staff(request: Request, u: User, b: Code) -> dict:
-        limit.check("signup", who(request), 10, 3600)
-        svc.become_staff(u[0], b.code)
+    # ---------------------------------------------------------------- the super admin
+    def admin_in(token: str, body: dict | None = None) -> JSONResponse:
+        response = JSONResponse({"ok": True, **(body or {})})
+        response.set_cookie(ADMIN_COOKIE, token, max_age=ADMIN_SECONDS, httponly=True, secure=secure, samesite="strict", path="/api")
+        return response
+
+    def with_qr(found: dict) -> dict:
+        return {"secret": found["secret"], "qr": segno.make(found["url"], error="m").svg_data_uri(scale=6, border=2, dark="#10231c", light="#fff")}
+
+    @app.post("/api/admin/begin")
+    def admin_begin(request: Request, b: AdminNew) -> dict:
+        limit.check("admin-setup", who(request), 20, 3600)
+        return with_qr(svc.admin_begin(b.code, b.username, b.password))
+
+    @app.post("/api/admin/create")
+    def admin_create(request: Request, b: AdminCreate) -> JSONResponse:
+        limit.check("admin-setup", who(request), 20, 3600)
+        token, recovery = svc.admin_create(b.code, b.username, b.password, b.secret, b.otp, agent(request))
+        return admin_in(token, {"recovery": recovery})
+
+    @app.post("/api/admin/login")
+    def admin_login(request: Request, b: AdminLogin) -> JSONResponse:
+        limit.check("admin-login", who(request), 20, 600)
+        return admin_in(svc.admin_login(b.username, b.password, b.code, agent(request)))
+
+    @app.post("/api/admin/new-password")
+    def admin_new_password(request: Request, b: AdminPassword) -> JSONResponse:
+        limit.check("admin-login", who(request), 20, 600)
+        token, recovery = svc.admin_new_password(b.username, b.recovery, b.code, b.password, agent(request))
+        return admin_in(token, {"recovery": recovery})
+
+    @app.post("/api/admin/new-phone")
+    def admin_new_phone(request: Request, b: AdminPhone) -> Response:
+        limit.check("admin-login", who(request), 20, 600)
+        found = svc.admin_new_phone(b.username, b.recovery, b.password, b.secret, b.code, agent(request))
+        return admin_in(found["token"], {"recovery": found["recovery"]}) if b.secret else JSONResponse(with_qr(found))
+
+    @app.get("/api/admin/state")
+    def admin_state(u: Ours) -> dict:
+        return svc.admin_state(*u)
+
+    @app.patch("/api/admin/me")
+    def admin_edit(u: OursChange, b: AdminMe) -> dict:
+        svc.admin_edit(u[0], b.email, b.phone)
         return {"ok": True}
 
+    @app.post("/api/admin/password")
+    def admin_password(u: OursChange, b: Password) -> dict:
+        limit.check("two-step", u[0], 10, 600)
+        svc.admin_change_password(*u, b.old, b.new)
+        return {"ok": True}
+
+    @app.post("/api/admin/recovery")
+    def admin_recovery(u: OursChange) -> dict:
+        return {"recovery": svc.admin_recovery(u[0])}
+
+    @app.post("/api/admin/authenticator")
+    def admin_authenticator(u: OursChange, b: AdminKey) -> dict:
+        limit.check("two-step", u[0], 10, 600)
+        found = svc.admin_authenticator(u[0], b.secret, b.code)
+        return with_qr(found) if found else {"ok": True}
+
+    @app.delete("/api/admin/sessions/{session}")
+    def admin_end_session(u: Ours, session: str) -> dict:
+        svc.end_session(u[0], session)
+        return {"ok": True}
+
+    @app.post("/api/admin/logout")
+    def admin_logout(request: Request) -> JSONResponse:
+        svc.logout(*admin(request))
+        response = JSONResponse({"ok": True})
+        response.delete_cookie(ADMIN_COOKIE, path="/api")
+        return response
+
     @app.get("/api/invites")
-    def invites(u: User) -> dict:
+    def invites(u: Ours) -> dict:
         return {"invites": svc.invites(u[0])}
 
     @app.post("/api/invites")
-    def invite(u: User, b: InviteIn) -> dict:
+    def invite(u: Ours, b: InviteIn) -> dict:
         return svc.invite(u[0], b.email, b.note)
 
     @app.delete("/api/invites/{invite}")
-    def cancel_invite(u: User, invite: str) -> dict:
+    def cancel_invite(u: Ours, invite: str) -> dict:
         svc.cancel_invite(u[0], invite)
         return {"ok": True}
 
@@ -683,7 +805,7 @@ def create_app(cfg: Settings | None = None, service: Service | None = None, work
 
     @app.patch("/api/sites/{site}")
     def edit_site(u: User, site: str, b: SiteEdit) -> dict:
-        svc.edit_site(u[0], site, b.name, b.pause)
+        svc.edit_site(u[0], site, b.name, b.pause, b.no_zones)
         return {"ok": True}
 
     @app.delete("/api/sites/{site}")
@@ -953,6 +1075,10 @@ def create_app(cfg: Settings | None = None, service: Service | None = None, work
     @app.get("/")
     def index() -> FileResponse:
         return FileResponse(WEB / "index.html", media_type="text/html", headers={"Cache-Control": "no-cache"})
+
+    @app.get("/admin")
+    def admin_page() -> FileResponse:
+        return FileResponse(WEB / "index.html", media_type="text/html", headers={"Cache-Control": "no-cache", "X-Robots-Tag": "noindex"})
 
     @app.get("/demo")
     def demo() -> HTMLResponse:

@@ -156,13 +156,9 @@ def door(s, **headers):
 
 def test_one_invitation_per_customer(svc):
     svc.cfg.signup_code = "tadoba-setup"
-    me = {"email": "me@wd.in", "password": "long enough", "name": "Me"}
     boss, c = door(svc), door(svc)
-    assert boss.post("/api/signup", json=me).status_code == 422
-    assert boss.post("/api/signup", json={**me, "code": "tadoba-setup"}).status_code == 200
-    # The setup code is used up: it cannot be passed around
-    assert c.post("/api/signup", json={**me, "email": "x@x.in", "code": "tadoba-setup"}).status_code == 422
-    assert not c.get("/api/config").json()["setup"]
+    assert c.post("/api/signup", json={"email": "x@x.in", "password": "long enough", "name": "X", "code": "tadoba-setup"}).status_code == 422
+    open_admin(boss, "tadoba-setup")
 
     def invite(email):
         r = boss.post("/api/invites", json={"email": email})
@@ -180,7 +176,7 @@ def test_one_invitation_per_customer(svc):
     assert door(svc).post("/api/signup", json={**guest, "email": "guest@x.in", "invite": token}).status_code == 404  # once
     assert boss.post("/api/invites", json={"email": "guest@x.in"}).status_code == 422  # has an account
     # Customers cannot invite, look at or cancel invitations
-    assert [c.get("/api/invites").status_code, c.post("/api/invites", json={"email": "z@x.in"}).status_code, c.delete(f"/api/invites/{iid}").status_code] == [404] * 3
+    assert [c.get("/api/invites").status_code, c.post("/api/invites", json={"email": "z@x.in"}).status_code, c.delete(f"/api/invites/{iid}").status_code] == [401] * 3
     two, token2 = invite("two@x.in")
     boss.delete(f"/api/invites/{two}")
     assert c.post("/api/invited", json={"invite": token2}).status_code == 404
@@ -190,17 +186,131 @@ def test_one_invitation_per_customer(svc):
     svc.store.put("invite", {**doc, "expires": time.time() - 1})
     assert c.post("/api/invited", json={"invite": token3}).status_code == 404
     assert {i["status"] for i in boss.get("/api/invites").json()["invites"]} == {"used", "cancelled", "expired"}
-    # Our own account sees no customer's site or alert
-    c.post("/api/sites", json={"name": "Private"})
-    assert state(boss)["sites"] == []
 
 
-def test_an_older_account_becomes_ours_once(owner, svc):
+ADMIN = {"username": "Nagpur.Boss", "password": "a very long password"}
+
+
+def otp(secret, late=0):
+    return totp.code_at(secret, int(time.time() // 30) + late)
+
+
+def open_admin(c, code):
+    """The admin with its authenticator. Leaves the code of now unused."""
+    got = c.post("/api/admin/begin", json={**ADMIN, "code": code})
+    assert got.status_code == 200, got.text
+    c.secret = got.json()["secret"]
+    r = c.post("/api/admin/create", json={**ADMIN, "code": code, "secret": c.secret, "otp": otp(c.secret, -1)})
+    assert r.status_code == 200, r.text
+    c.recovery = r.json()["recovery"]
+    c.id = c.cookies["watchdog_admin"].split(".")[0]
+
+
+def test_admin_opens_once_with_the_setup_code(svc):
+    c, other = door(svc), door(svc)
+    assert c.post("/api/admin/begin", json={**ADMIN, "code": ""}).status_code == 403  # a server without a code has no admin
     svc.cfg.signup_code = "tadoba-setup"
-    assert state(owner)["needs_setup"]
-    assert owner.post("/api/staff", json={"code": "wrong"}).status_code == 422
-    assert owner.post("/api/staff", json={"code": "tadoba-setup"}).status_code == 200
-    assert state(owner)["account"]["staff"] and owner.post("/api/staff", json={"code": "tadoba-setup"}).status_code == 422
+    assert c.get("/api/config").json()["admin_setup"] and c.get("/admin").status_code == 200
+    for wrong in ({"code": "guess"}, {"code": "tadoba-setup", "password": "too short"}, {"code": "tadoba-setup", "username": "a b"}, {"code": "tadoba-setup", "password": "nagpur.boss 123"}):
+        assert c.post("/api/admin/begin", json={**ADMIN, **wrong}).status_code in (403, 422), wrong
+    secret = c.post("/api/admin/begin", json={**ADMIN, "code": "tadoba-setup"}).json()["secret"]
+    assert c.post("/api/admin/create", json={**ADMIN, "code": "tadoba-setup", "secret": secret, "otp": "000000"}).status_code == 422
+    assert c.get("/api/config").json()["admin_setup"]  # nothing happened yet
+    open_admin(c, "tadoba-setup")
+    assert c.get("/api/admin/state").json()["account"]["name"] == "nagpur.boss"
+    assert not c.get("/api/config").json()["admin_setup"]
+    assert other.post("/api/admin/begin", json={**ADMIN, "code": "tadoba-setup"}).status_code == 403  # used up
+    # It is no customer, and its cookie opens nothing of a customer
+    assert c.get("/api/state").status_code == 401 and other.get("/api/admin/state").status_code == 401
+    other.cookies.set("watchdog", c.cookies["watchdog_admin"])
+    assert other.get("/api/state").status_code == 401
+    # Everything lost: a new code on the server opens a new admin, and the old one is gone
+    svc.cfg.signup_code = "second-code"
+    assert c.get("/api/business").status_code == 200  # until somebody uses it, the old one works
+    open_admin(other, "second-code")
+    assert c.get("/api/admin/state").status_code == 401 and other.get("/api/business").status_code == 200
+
+
+def test_admin_signs_in_and_finds_the_way_back(svc):
+    svc.cfg.signup_code = "setup"
+    c, new = door(svc), door(svc)
+    open_admin(c, "setup")
+    log_in = lambda **x: new.post("/api/admin/login", json={**ADMIN, "code": "", **x})
+    assert {log_in().text, log_in(password="wrong", code=otp(c.secret)).text, log_in(username="nobody", code=otp(c.secret)).text}.__len__() == 1  # says not which part
+    assert log_in(username="NAGPUR.boss", code=otp(c.secret)).status_code == 200
+    assert log_in(code=otp(c.secret)).status_code == 401  # a code works once
+    assert new.post("/api/login", json={"email": "nagpur.boss", "password": ADMIN["password"]}).status_code == 401  # not on the customers' page
+    # Password lost
+    forgot = {"username": "nagpur.boss", "recovery": c.recovery, "password": "another long password"}
+    assert new.post("/api/admin/new-password", json={**forgot, "code": "000000"}).status_code == 401
+    assert new.post("/api/admin/new-password", json={**forgot, "recovery": "AAAA-BBBB-CCCC-DDDD", "code": otp(c.secret, 1)}).status_code == 401
+    r = new.post("/api/admin/new-password", json={**forgot, "code": otp(c.secret, 1)})
+    assert r.status_code == 200 and c.get("/api/admin/state").status_code == 401
+    # Authenticator lost
+    lost = {"username": "nagpur.boss", "recovery": r.json()["recovery"], "password": "another long password"}
+    assert new.post("/api/admin/new-phone", json={**lost, "recovery": c.recovery}).status_code == 401  # the old code is used up
+    secret = new.post("/api/admin/new-phone", json=lost).json()["secret"]
+    assert new.get("/api/admin/state").status_code == 200  # nothing changed so far
+    r = new.post("/api/admin/new-phone", json={**lost, "secret": secret, "code": otp(secret)})
+    assert r.status_code == 200 and r.json()["recovery"] != lost["recovery"]
+    assert log_in(password="another long password", code=otp(c.secret, 1)).status_code == 401
+    # Five wrong tries, also with the recovery code, then nothing works for a while
+    for _ in range(5):
+        log_in(password="wrong", code=otp(secret, 1))
+    assert log_in(password="another long password", code=otp(secret, 1)).status_code == 401
+    # A working day, then it ends
+    account, sid, _ = new.cookies["watchdog_admin"].split(".")
+    svc.store.put(f"a:{account}", {**svc.store.get(f"a:{account}", f"session-{sid}"), "ts": time.time() - 13 * 3600})
+    assert new.get("/api/admin/state").status_code == 401
+
+
+def test_admin_profile(us, svc):
+    assert us.patch("/api/admin/me", json={"email": "me@b.in", "phone": "98765 43210"}).status_code == 200
+    assert us.get("/api/admin/state").json()["account"]["phone"] == "+919876543210"
+    assert us.post("/api/admin/password", json={"old": "wrong", "new": "yet another password"}).status_code == 422
+    assert us.post("/api/admin/password", json={"old": ADMIN["password"], "new": "yet another password"}).status_code == 200
+    assert us.post("/api/admin/recovery").json()["recovery"] != us.recovery
+    secret = us.post("/api/admin/authenticator", json={}).json()["secret"]
+    assert us.post("/api/admin/authenticator", json={"secret": secret, "code": "000000"}).status_code == 422
+    assert us.post("/api/admin/authenticator", json={"secret": secret, "code": otp(secret)}).status_code == 200
+    # Ten minutes later a change needs a code again
+    sid = us.cookies["watchdog_admin"].split(".")[1]
+    svc.store.put(f"a:{us.id}", {**svc.store.get(f"a:{us.id}", f"session-{sid}"), "proved": time.time() - 700})
+    assert us.get("/api/business").status_code == 200
+    r = us.post("/api/admin/recovery")
+    assert r.json()["need"] == "verify" and list(r.json()["to"]) == ["app"]
+    assert us.post("/api/verify", json={"ticket": r.json()["ticket"], "app": otp(secret, 1)}).status_code == 200
+    assert us.post("/api/admin/recovery").status_code == 200
+    assert us.post("/api/admin/logout").status_code == 200 and us.get("/api/admin/state").status_code == 401
+
+
+def test_business_moves_from_the_customer_account_to_the_admin(owner, svc):
+    """The live server of 2027-01-01: the operator was a customer account with a mark."""
+    account = owner.cookies["watchdog"].split(".")[0]
+    svc.store.put(f"a:{account}", {**svc.store.get(f"a:{account}", "account"), "staff": True, "phone": "+919876543210"})
+    svc.store.put("system", {"id": "staff", "account": account})
+    svc.store.put("system", {"id": "config", "values": {}, "keys": {}})
+    svc.cfg.signup_code = "setup"
+    svc._retire_staff()
+    assert owner.get("/api/business").status_code == 401
+    me = state(owner)
+    assert me["account"]["free"] and me["sites"][0]["name"] == "Moharli"  # still signed in, nothing lost
+    boss = door(svc)
+    open_admin(boss, "setup")  # the code that was used for the first account opens the admin once
+    assert boss.get("/api/admin/state").json()["account"]["email"] == "a@b.in"
+    seen = boss.get("/api/business/customers").json()["customers"]
+    assert [(c["email"], c["free"]) for c in seen] == [("a@b.in", True)]
+    assert boss.get("/api/business/report").json()["now"]["income"] == 0
+
+
+def test_guide_remembers_what_was_done(owner):
+    s = state(owner)["sites"][0]
+    assert not s["tested"] and not s["no_zones"]
+    contact(owner)
+    owner.post(f"/api/sites/{owner.site}/test-alert")
+    owner.patch(f"/api/sites/{owner.site}", json={"no_zones": True})
+    s = state(owner)["sites"][0]
+    assert s["tested"] and s["no_zones"] and s["name"] == "Moharli"
 
 
 def test_second_step(owner, svc):
@@ -554,7 +664,7 @@ def test_every_address_refuses_another_customer(owner, svc):
     b_site = b.post("/api/sites", json={"name": "B"}).json()["id"]
     nobody = door(svc)
     before = (state(owner)["sites"], state(owner)["alerts"])
-    open_to_all = {"/api/config", "/api/signup", "/api/login", "/api/reset", "/api/invited", "/api/verify", "/api/verify/again"}
+    open_to_all = {"/api/config", "/api/signup", "/api/login", "/api/reset", "/api/invited", "/api/verify", "/api/verify/again", *(f"/api/admin/{x}" for x in ("begin", "create", "login", "new-password", "new-phone"))}
     tried = 0
     for route in all_routes(owner.app):
         if not route.path.startswith("/api/"):
@@ -569,7 +679,8 @@ def test_every_address_refuses_another_customer(owner, svc):
                 if site == b_site and not ("{site}" in route.path and route.path.count("{") > 1):
                     continue
                 r = b.request(method, route.path.format(**{**ids, "site": site}), json=bodies.get(route.name, {}))
-                assert r.status_code == 404, (method, route.path, r.status_code)
+                ours = route.path.startswith(("/api/business", "/api/admin", "/api/invites"))
+                assert r.status_code == (401 if ours else 404), (method, route.path, r.status_code)
                 tried += 1
     assert tried >= 18
     assert b.post(f"/api/sites/{b_site}/link-code", json={"replaces": ids["device"]}).status_code == 404
@@ -1107,19 +1218,12 @@ TOKEN = "123456789:" + "A" * 35
 
 @pytest.fixture
 def us(svc):
-    """Our own account, with the free second step on."""
+    """The super admin."""
     svc.cfg.signup_code = "setup"
     c = door(svc)
-    assert c.post("/api/signup", json={"email": "me@b.in", "password": "long enough", "name": "Us", "code": "setup"}).status_code == 200
-    c.id = svc._account_by_email("me@b.in")[0]
-    assert c.get("/api/business").json()["need"] == "two_step"
-    secret = c.post("/api/two-step/start").json()["secret"]
-    c.post("/api/two-step/on", json={"code": totp.code_at(secret, int(time.time() // 30) - 1)})
-    token = c.cookies["watchdog"].split(".")[1]
-    r = c.get("/api/business").json()
-    assert r["need"] == "verify"
-    assert c.post("/api/verify", json={"ticket": r["ticket"], "app": totp.code_at(secret, int(time.time() // 30))}).status_code == 200
-    c.sid, svc.cfg.signup_code = token, ""
+    open_admin(c, "setup")
+    assert c.patch("/api/admin/me", json={"email": "me@b.in"}).status_code == 200
+    svc.cfg.signup_code = ""
     return c
 
 
@@ -1161,7 +1265,7 @@ def test_business_area_is_closed_to_customers(us, customer, svc):
             for method in route.methods - {"HEAD"}:
                 body = {"values": {"product_name": "X"}, "what": "pause", "on": True}
                 r = customer.request(method, route.path.format(customer=us.id), json=body)
-                assert r.status_code == 404, (method, route.path)
+                assert r.status_code == 401, (method, route.path)
     assert svc.cfg.product_name == "WatchDog"
     assert us.post(f"/api/business/customers/{us.id}", json={"what": "delete", "value": "me@b.in"}).status_code == 404  # not ourselves
 
@@ -1218,7 +1322,7 @@ def test_every_provider_gets_what_it_wants(us, customer, svc, net):
     calls, _ = net
     svc.cfg.public_url = "https://app.example"
     customer.post("/api/phone", json={"phone": "9876543210"})
-    us.post("/api/phone", json={"phone": "9876500000"})
+    us.patch("/api/admin/me", json={"email": "me@b.in", "phone": "9876500000"})
     put(us, call_provider="exotel", sms_provider="exotel", whatsapp_provider="meta", exotel_sid="ex1", exotel_key="k", exotel_token="t", exotel_from_number="080", exotel_flow="77",
         exotel_sms_from="WDOG", dlt_entity="1", dlt_message="2", meta_phone_id="55", meta_token="mt", meta_wa_message="note")
     for way in ("call", "sms", "whatsapp"):

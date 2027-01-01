@@ -48,7 +48,7 @@ class Payments:
     def billing(self, account: dict, now: float | None = None) -> dict:
         """state: test, paid, soon, due (still everything works) or over (calls, SMS and WhatsApp stop)."""
         now = now or time.time()
-        if not self.paying() or account.get("staff"):
+        if not self.paying() or account.get("free"):
             return {"state": "test" if not self.paying() else "paid", "until": 0}
         since = (self.store.get("system", "config") or {}).get("paying_since", 0)
         until = account.get("paid_until") or account.get("trial_until") or max(account["created"], since) + self.cfg.trial_days * 86400
@@ -66,7 +66,7 @@ class Payments:
                 raise Problem(f"{plan['name']} covers {plan['cameras']} active cameras and you have {active}. Switch off {active - plan['cameras']} first.")
             account = self._account(account_id)
             total = self.price(plan)["total"]
-            if not self.paying() or total <= 0 or account.get("staff"):
+            if not self.paying() or total <= 0 or account.get("free"):
                 self.store.put(acct(account_id), {**account, "plan": plan_id, "trial": False, "plan_since": time.time()})
                 return {}
         ref = "p" + secrets.token_hex(12)

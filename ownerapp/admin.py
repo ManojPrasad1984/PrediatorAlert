@@ -151,7 +151,7 @@ class Business:
 
     # ---------------------------------------------------------------- the page
     def business_view(self, account_id: str) -> dict:
-        self._staff(account_id)
+        self._admin(account_id)
         keys = (self.store.get("system", "config") or {}).get("keys", {})
         values = {n: ("" if n in SECRET else getattr(self.cfg, n)) for n in FIELDS if FIELDS[n]["kind"] != "plans"} | {"plans_json": self.cfg.plans}
         live = {n: c.live for n, c in self.channels.items()} | {"phone code": self.codes.live()["phone"], "payment": self.paying()}
@@ -214,7 +214,7 @@ class Business:
 
     def save_business(self, account_id: str, values: dict) -> dict:
         """Only the given settings change. An empty key means: remove it."""
-        self._staff(account_id)
+        self._admin(account_id)
         if not values or set(values) - set(FIELDS):
             raise Problem("Nothing to save.")
         clean = {n: self._clean(n, v) for n, v in values.items()}
@@ -260,21 +260,23 @@ class Business:
 
     def try_out(self, account_id: str, what: str) -> str:
         """Sends one real message to the operator, and nobody else. Returns what to look for."""
-        account = self._staff(account_id)
+        account = self._admin(account_id)
         name = self.cfg.product_name
+        if what == "email" and not account["email"]:
+            raise Problem("First add your email in your admin profile.")
         if what == "payment":
             if not self.paying():
                 raise Problem("Payment is off.")
             from ownerapp.payments import Razorpay
 
             try:
-                Razorpay(*self._razorpay()).create(100, "test" + os.urandom(8).hex(), f"{name}: test, please do not pay", f"{self.cfg.public_url}/paid", account["name"], account["email"])
+                Razorpay(*self._razorpay()).create(100, "test" + os.urandom(8).hex(), f"{name}: test, please do not pay", f"{self.cfg.public_url}/paid", self.cfg.business_name or name, account["email"] or self.cfg.smtp_from)
             except RuntimeError as exc:
                 raise Problem(str(exc)) from None
             return "Razorpay accepted the keys and made a payment page. Nothing was charged."
         phone = account.get("phone", "")
         if what != "email" and not phone:
-            raise Problem("First add your own mobile number under Settings.")
+            raise Problem("First add your mobile number in your admin profile.")
         try:
             if what == "phone code":
                 sender = self.codes.senders["phone"]

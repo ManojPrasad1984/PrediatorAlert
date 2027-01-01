@@ -25,7 +25,7 @@ class Settings:
     cosmos_key: str = field(default="", repr=False)
     cosmos_database: str = "predatoralert"
     cosmos_container: str = "watchdog"
-    signup_code: str = field(default="", repr=False)  # opens our own first account, once; customers then need an invitation. Empty = anyone may open an account
+    signup_code: str = field(default="", repr=False)  # opens the super admin at /admin, once; customers then need an invitation. Empty = anyone may open an account
     plans_json: str = field(default="", repr=False)
     trial_plan: str = "intermediate"
     behind_proxy: bool = False  # trust the last X-Forwarded-For address

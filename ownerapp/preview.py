@@ -24,8 +24,7 @@ def sample() -> dict:
     """What our own area shows, from the real server code, with made-up customers in a database in memory."""
     rnd, now = random.Random(7), time.time()
     svc = Service(Settings(public_url="https://watchdog.example", sqlite_path=":memory:", config_key="sample"))
-    svc.store.put("system", {"id": "staff", "account": "0" * 16})
-    svc.store.put("a:" + "0" * 16, {"id": "account", "staff": True, "name": "Asha Demo", "email": "asha@example.com", "created": now})
+    svc.store.put("a:" + "0" * 16, {"id": "account", "admin": True, "name": "asha.office", "username": "asha.office", "email": "office@example.com", "phone": "", "created": now})
     people = [
         ("Teak Grove Resort", "advance", 12, 62), ("Lake View Farm", "intermediate", 6, 51), ("City Transport", "advance", 9, 44), ("Green Acres", "basic", 3, 35),
         ("Hill Top Villa", "basic", 2, 27), ("Sunrise Traders", "intermediate", 5, 18), ("Old Mill House", "basic", 4, 9), ("River Camp", "intermediate", 0, 1),

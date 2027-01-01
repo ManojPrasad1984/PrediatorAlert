@@ -12,8 +12,8 @@ const alert = (n, ago, more) => ({ id: 'alert-' + String(n).padStart(24, '0'), k
 const all = (a, b) => [msg(a, 'telegram', 'sent'), ...['call', 'whatsapp', 'sms'].flatMap(c => [msg(a, c), ...(b ? [msg(b, c, 'cancelled', 1, 2)] : [])])]
 const phone = (id, name, more) => ({ id, name, api: 2, version: '0.3', last_seen: T0 - 40, battery: 96, charging: true, temp_c: 34, online: true, watching: true, sharp: true, alarm_here: false, public_key: 'demo', waiting: false, error: '', problems: [], found: [{ host: '192.168.0.11', brand: 'CP_PLUS', name: '', channels: 4 }], recorders: [], commands: [], free_mb: 5200, wifi_dbm: -74, network: 'wifi', since_start: 260000, phone: { model: 'realme P1 5G' }, locked: true, can: ['zones'], ...more })
 const S = {
-  account: { name: 'Asha Demo', email: 'asha@example.com', plan: 'intermediate', trial: true, two_step: false, staff: false, phone: '+91 55500 10001', phone_ok: true, email_ok: true }, needs_setup: false, usage: { alerts: 12, cameras: 3 }, push_devices: 2,
-  sites: [{ id: site, name: 'Teak Grove Resort', timezone: tz, paused_until: 0,
+  account: { name: 'Asha Demo', email: 'asha@example.com', plan: 'intermediate', trial: true, two_step: false, phone: '+91 55500 10001', phone_ok: true, email_ok: true }, usage: { alerts: 12, cameras: 3 }, push_devices: 2,
+  sites: [{ id: site, name: 'Teak Grove Resort', timezone: tz, paused_until: 0, tested: T0 - 260000,
     contacts: [{ id: 'a', name: 'Asha', phone: '+91 55500 10001', email: '', step: 1, channels: ['telegram', 'call', 'whatsapp', 'sms'], telegram: 1, telegram_name: 'Asha' }, { id: 'b', name: 'Night guard', phone: '+91 55500 10002', email: '', step: 1, channels: ['call'] }, { id: 'c', name: 'Manager', phone: '+91 55500 10003', email: '', step: 2, channels: ['telegram', 'call'] }],
     devices: [phone('d', 'Reception phone', { battery: 84, charging: false, problems: [{ key: 'power', level: 'bad', since: T0 - 300, text: 'The charger is unplugged or has no power. Battery 84%.' }, { key: 'wifi', level: 'warn', since: T0 - 1900, text: 'The Wi-Fi signal is weak. Move the phone closer to the router.' }], recorders: [{ id: 'r1', host: '192.168.0.11', brand: 'CP_PLUS', needs_login: false, state: 'ok', channels: [1, 2, 3, 4, 5, 6] }], found: [{ host: '192.168.0.11', brand: 'CP_PLUS' }, { host: '192.168.0.40', brand: 'HIKVISION', name: 'Parking', channels: 8 }], commands: [{ id: 'q', type: 'test_detection', recorder: '', ts: T0 - 7200, at: T0 - 7190, status: 'done', text: 'Passed. Tiger found, 91% sure.' }] })],
     cameras: [cam('d-c1', 'Fence line', { zones: [{ id: 'z1', name: 'the fence gate', watch: 'stay', points: [[.3, .3], [.68, .3], [.72, .95], [.26, .95]], start: 1320, end: 360, seconds: 30 }] }), cam('d-c2', 'Water hole', { people: false }), cam('d-c3', 'East trail', { start: 1140, end: 360 }), cam('d-c4', 'Kitchen yard', { active: false, photo_at: 0, muted: 9 })] }],
@@ -25,7 +25,7 @@ const S = {
     alert(5, 53900, { type: 'health', status: 'info', text: 'No word from Reception phone for 66 minutes. The site is not being watched. Check its power and internet.' }),
     alert(6, 98000, { species: 'leopard', camera: 'Fence line', status: 'false', messages: all('Asha', 'Manager') }),
     alert(7, 181000, { species: 'leopard', camera: 'Water hole', messages: all('Asha', 'Manager'), closed_by: 'Manager', closed_at: T0 - 180880 }),
-    alert(8, 260000, { species: 'leopard', camera: 'Test camera', test: true, confidence: null, messages: all('Asha') })],
+    alert(8, 260000, { species: 'person', camera: 'Test camera', test: true, confidence: null, messages: all('Asha') })],
 }
 const PERSON = 'data:image/svg+xml,' + encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 480"><rect width="640" height="480" fill="#2b332f"/><path d="M0 300h640v180H0z" fill="#3c4641"/><g fill="#1b211e"><path d="M40 90h200v230H40z"/><path d="M270 130h6v190h-6zM330 130h6v190h-6zM390 130h6v190h-6zM510 130h6v190h-6zM570 130h6v190h-6zM260 160h380v5H260zM260 250h380v5H260z"/></g><path d="M70 120h50v60H70zM150 120h50v60h-50z" fill="#4b574f"/><g fill="#0c100e"><circle cx="452" cy="182" r="21"/><path d="M426 210q26-14 52 0l10 78-14 4-4-30-2 62 8 92h-22l-10-80-12 80h-22l10-92-2-62-6 34-14-4z"/></g><path d="M484 284h40v30h-40z" fill="#0c100e"/><rect x="400" y="148" width="132" height="278" fill="none" stroke="#e8501f" stroke-width="4"/><path d="M400 120h104v28H400z" fill="#e8501f"/><g font-family="sans-serif" fill="#fff"><text x="409" y="141" font-size="20">Person</text><text x="18" y="462" font-size="18" opacity=".8">Sample drawing, not a photo</text></g></svg>')
 const PICS = { 'd-c1': 'fence', 'd-c2': 'pond', 'd-c3': 'trail' }
@@ -42,7 +42,7 @@ const routes = [
   ['POST', /^\/verify\/again$/, () => ({ failed: {} })],
   ['POST', /^\/email$/, b => { S.account.email = b.email }],
   ['POST', /^\/phone$/, b => { S.account.phone = b.phone }],
-  ['GET', /^\/config$/, () => ({ product: 'WatchDog', plans, invite: false, setup: false, pauses: [30, 120, 480], payments: 'test', telegram: 'demo_bot', codes_by: '', business: {}, live: { telegram: true, call: false, whatsapp: false, sms: false, email: false }, push_key: '', app_first: 60, confirm: 90, retention: 30, site_app_url: '', codes: { email: true, phone: true } })],
+  ['GET', /^\/config$/, () => ({ product: 'WatchDog', plans, invite: false, admin_setup: false, pauses: [30, 120, 480], payments: 'test', telegram: 'demo_bot', codes_by: '', business: {}, live: { telegram: true, call: false, whatsapp: false, sms: false, email: false }, push_key: '', app_first: 60, confirm: 90, retention: 30, site_app_url: '', codes: { email: true, phone: true } })],
   ['GET', /^\/state$/, () => ({ ...S, now: now(), plan: limit(), billing: { state: 'test', until: 0 }, payments: [], usage: { ...S.usage, cameras: active() } })],
   ['GET', /^\/alerts\?/, () => ({ alerts: [] })],
   ['GET', /^\/alerts\/(.+)$/, (_, id) => S.alerts.find(a => a.id === id)],
@@ -50,10 +50,10 @@ const routes = [
   ['POST', /^\/plan$/, b => { const p = plans.find(x => x.id === b.plan), n = active(); need(n <= p.cameras, `${p.name} covers ${p.cameras} active cameras and you have ${n}. Switch off ${n - p.cameras} first.`); Object.assign(S.account, { plan: b.plan, trial: false }) }],
   ['PATCH', /^\/me$/, b => { S.account.name = b.name }],
   ['POST', /^\/sites$/, b => { const id = 's' + next++; S.sites.push({ id, name: b.name, timezone: tz, paused_until: 0, contacts: [], devices: [], cameras: [] }); return { id } }],
-  ['PATCH', /^\/sites\/(\w+)$/, (b, s) => { if (b.name) s.name = b.name; if ('pause' in b) s.paused_until = b.pause ? now() + b.pause * 60 : 0 }],
+  ['PATCH', /^\/sites\/(\w+)$/, (b, s) => { if (b.name) s.name = b.name; if (b.no_zones) s.no_zones = true; if ('pause' in b) s.paused_until = b.pause ? now() + b.pause * 60 : 0 }],
   ['DELETE', /^\/sites\/(\w+)$/, (_, s) => { S.sites = S.sites.filter(x => x !== s) }],
   ['POST', /^\/sites\/(\w+)\/link-code$/, (b, s) => { setTimeout(() => { if (b?.replaces) { const o = s.devices.find(d => d.id === b.replaces); o.name = 'New phone'; return } s.devices.push(phone('p' + next++, 'Spare phone', { last_seen: now() })) }, 6000); return { code: '48210375', seconds: 900, qr: img.icon } }],
-  ['POST', /^\/sites\/(\w+)\/test-alert$/, (_, s) => { need(s.contacts.length || S.push_devices, 'Add a person to alert first, or switch on alarms on this phone.'); S.alerts.unshift(alert(next++, 0, { site: s.id, site_name: s.name, ts: now(), received: now(), species: 'leopard', camera: 'Test camera', test: true, status: 'open', closed_by: '', confidence: null, messages: s.contacts.filter(c => c.step === s.contacts[0].step).flatMap(c => c.channels.map(x => msg(c.name, x))) })) }],
+  ['POST', /^\/sites\/(\w+)\/test-alert$/, (_, s) => { need(s.contacts.length || S.push_devices, 'Add a person to alert first, or switch on alarms on this phone.'); s.tested = now(); S.alerts.unshift(alert(next++, 0, { site: s.id, site_name: s.name, ts: now(), received: now(), species: 'person', camera: 'Test camera', test: true, status: 'open', closed_by: '', confidence: null, messages: s.contacts.filter(c => c.step === s.contacts[0].step).flatMap(c => c.channels.map(x => msg(c.name, x))) })) }],
   ['DELETE', /^\/sites\/(\w+)\/devices\/(\w+)$/, (_, s, id) => { s.devices = s.devices.filter(d => d.id !== id); s.cameras.forEach(c => { if (c.id.startsWith(id + '-')) c.lost = true }) }],
   ['PATCH', /^\/sites\/(\w+)\/devices\/(\w+)$/, (b, s, id) => later(dev(s, id), b)],
   ['POST', /^\/sites\/(\w+)\/devices\/(\w+)\/near$/, () => {}],
@@ -81,9 +81,15 @@ const routes = [
 function business() {
   const B = window.DEMO_STAFF
   if (!B) return []
-  S.account.staff = true
-  const one = id => B.customers.find(c => c.id === id), deed = (what, about = '') => Object.values(B.report).forEach(r => r.deeds.unshift({ what, about, by: 'Asha Demo', ts: now() }))
+  const admin = { name: 'asha.office', email: 'office@example.com', phone: '', created: T0 - 900000 }
+  const one = id => B.customers.find(c => c.id === id), deed = (what, about = '') => Object.values(B.report).forEach(r => r.deeds.unshift({ what, about, by: 'asha.office', ts: now() }))
   return [
+    ['GET', /^\/admin\/state$/, () => ({ now: now(), admin: true, account: admin, sessions: [{ id: 'a', device: 'Chrome on Windows', since: T0 - 3000, seen: T0, this: true }] })],
+    ['PATCH', /^\/admin\/me$/, b => { Object.assign(admin, b) }],
+    ['POST', /^\/admin\/recovery$/, () => ({ recovery: 'DEMO-CODE-ONLY-HERE' })],
+    ['POST', /^\/admin\/authenticator$/, b => b.secret ? {} : { secret: 'SAMPLEKEYONLYFORDEMO', qr: img.icon }],
+    ['POST', /^\/admin\/(begin|new-phone)$/, b => b.secret ? { recovery: 'DEMO-CODE-ONLY-HERE' } : { secret: 'SAMPLEKEYONLYFORDEMO', qr: img.icon }],
+    ['POST', /^\/admin\/(login|create|new-password|password|logout)$/, () => {}],
     ['GET', /^\/invites$/, () => ({ invites: [] })],
     ['GET', /^\/business$/, () => B.settings],
     ['PUT', /^\/business$/, b => { for (const [k, v] of Object.entries(b.values)) { if (k in B.settings.keys) B.settings.keys[k] = { set: !!v, at: now() }; else B.settings.values[k] = v } B.settings.live.telegram = B.settings.keys.telegram_token.set; deed('settings'); return B.settings }],

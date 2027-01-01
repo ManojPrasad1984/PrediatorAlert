@@ -11,7 +11,6 @@ import base64
 import hashlib
 import hmac
 import logging
-import os
 import re
 import secrets
 import threading
@@ -26,7 +25,7 @@ from ownerapp import totp
 from ownerapp.admin import Business
 from ownerapp.channels import CHANNELS, PAID, Channel, Outgoing, Unreachable, build_channels
 from ownerapp.codes import Authenticator, Codes, build_senders, recovery_hash
-from ownerapp.common import NotFound, Problem, acct, digest
+from ownerapp.common import EMAIL, NotFound, Problem, acct, check_password, clean_phone, digest, hash_password
 from ownerapp.desk import Desk
 from ownerapp.logs import Logs, scrub
 from ownerapp.payments import Payments
@@ -34,6 +33,7 @@ from ownerapp.phones import SitePhones
 from ownerapp.push import Gone, Pusher, allowed
 from ownerapp.settings import Settings
 from ownerapp.store import Exists, Store, build_store
+from ownerapp.superadmin import ADMIN_SECONDS, SuperAdmin
 from ownerapp.telegram import TelegramBot
 
 log = logging.getLogger(__name__)
@@ -64,30 +64,7 @@ def headline(a: dict) -> str:
     return a["text"] if a.get("zone") and a["text"] else label(a["species"])
 
 
-def hash_password(password: str) -> str:
-    salt = os.urandom(16)
-    got = hashlib.scrypt(password.encode(), salt=salt, n=2**14, r=8, p=1, dklen=32)
-    return f"{salt.hex()}${got.hex()}"
-
-
-def check_password(password: str, stored: str) -> bool:
-    salt, want = stored.split("$")
-    got = hashlib.scrypt(password.encode(), salt=bytes.fromhex(salt), n=2**14, r=8, p=1, dklen=32)
-    return hmac.compare_digest(got.hex(), want)
-
-
 _DUMMY = hash_password(secrets.token_hex(8))  # same work for unknown emails, so timing tells nothing
-
-
-EMAIL = r"[^@\s]+@[^@\s]+\.[^@\s]+"
-
-
-def clean_phone(text: str) -> str:
-    """+91 form, or empty when it is not a mobile number."""
-    phone = re.sub(r"[\s()-]", "", text)
-    if re.fullmatch(r"0?[6-9]\d{9}", phone, re.ASCII):
-        phone = "+91" + phone[-10:]
-    return phone if re.fullmatch(r"\+[1-9]\d{7,14}", phone, re.ASCII) else ""
 
 
 def in_hours(minute: int, start: int, end: int) -> bool:
@@ -95,7 +72,7 @@ def in_hours(minute: int, start: int, end: int) -> bool:
     return start == end or (start <= minute < end if start < end else minute >= start or minute < end)
 
 
-class Service(SitePhones, TelegramBot, Payments, Business, Desk, Logs):
+class Service(SuperAdmin, SitePhones, TelegramBot, Payments, Business, Desk, Logs):
     def __init__(self, cfg: Settings, store: Store | None = None, channels: dict[str, Channel] | None = None):
         self.cfg = cfg
         self.store = store or build_store(cfg)
@@ -117,6 +94,7 @@ class Service(SitePhones, TelegramBot, Payments, Business, Desk, Logs):
                 pass
             system = self.store.get("system", "keys")
         self._link_secret = system["links"].encode()
+        self._retire_staff()
         self.pusher = Pusher(system["vapid"], cfg.public_url)
         if saved := self.store.get("system", "config"):
             self.use_config(saved)
@@ -127,23 +105,21 @@ class Service(SitePhones, TelegramBot, Payments, Business, Desk, Logs):
             self._due[(d["account"], d["id"])] = 0.0
 
     # ---------------------------------------------------------------- accounts
-    def signup(self, email: str, password: str, name: str, code: str = "", invite: str = "", device: str = "", phone: str = "", ticket: str = "") -> tuple[str, str, str]:
+    def signup(self, email: str, password: str, name: str, invite: str = "", device: str = "", phone: str = "", ticket: str = "") -> tuple[str, str, str]:
         """Returns (session token, device token, recovery code). The recovery code is shown only now.
 
-        With a setup code on the server, an account needs either a personal invitation, or the setup
-        code, which works once: for our own first account, the one that invites customers.
+        With a setup code on the server, an account needs a personal invitation from the admin.
         Email and mobile are proved with a code before anything is stored."""
         email, name, mobile = email.strip().lower(), name.strip(), clean_phone(phone)
         found = None
         if self.cfg.signup_code:
-            if invite:
-                found = self._invite(invite)
-                if not found:
-                    raise Problem("This invitation is used, cancelled or too old. Ask us for a new one.", 404)
-                if email != found["email"]:
-                    raise Problem("This invitation is for another email address.")
-            else:
-                self._check_setup(code)
+            if not invite:
+                raise Problem("You need a personal invitation to open an account. Ask us for one.")
+            found = self._invite(invite)
+            if not found:
+                raise Problem("This invitation is used, cancelled or too old. Ask us for a new one.", 404)
+            if email != found["email"]:
+                raise Problem("This invitation is for another email address.")
         if not re.fullmatch(EMAIL, email):
             raise Problem("Please enter a valid email address.")
         if not name:
@@ -155,42 +131,20 @@ class Service(SitePhones, TelegramBot, Payments, Business, Desk, Logs):
             raise Problem("There is already an account with this email. Sign in instead.")
         proved = self.codes.require("signup", digest(f"{email} {mobile}"), ticket, {"email": email, "phone": mobile}, proved=False)
         with self._locks["invite"]:
-            if invite and self.cfg.signup_code:
+            if self.cfg.signup_code:
                 found = self._invite(invite)  # used at the same moment
                 if not found:
                     raise Problem("This invitation is used, cancelled or too old. Ask us for a new one.", 404)
-            elif self.cfg.signup_code:
-                self._check_setup(code)
-            made = self._open_account(email, password, name, device, staff=bool(self.cfg.signup_code) and not found, phone=mobile, proved=proved)
+            made = self._open_account(email, password, name, device, phone=mobile, proved=proved)
             if found:
                 found.update(status="used", used_at=time.time())
                 self.store.put("invite", found, 90 * 86400)
         return made
 
-    def _check_setup(self, code: str) -> None:
-        if not self.needs_setup() or not hmac.compare_digest(code.strip().encode(), self.cfg.signup_code.encode()):
-            raise Problem("You need a personal invitation to open an account. Ask us for one.")
-
-    def needs_setup(self) -> bool:
-        return bool(self.cfg.signup_code) and not self.store.get("system", "staff")
-
-    def become_staff(self, account_id: str, code: str) -> None:
-        """For an account that is older than invitations."""
-        with self._locks["invite"], self._locks[account_id]:
-            self._check_setup(code)
-            self.store.put(acct(account_id), {**self._account(account_id), "staff": True})
-            self.store.put("system", {"id": "staff", "account": account_id})
-
     # ---------------------------------------------------------------- invitations
-    def _staff(self, account_id: str) -> dict:
-        account = self._account(account_id)
-        if not account.get("staff"):
-            raise NotFound
-        return account
-
     def invite(self, account_id: str, email: str, note: str = "") -> dict:
         """One link for one customer: works once, for their email only, for a week. We keep only its hash."""
-        self._staff(account_id)
+        self._admin(account_id)
         email = email.strip().lower()
         if not re.fullmatch(EMAIL, email):
             raise Problem("Please enter the customer's email address.")
@@ -222,7 +176,7 @@ class Service(SitePhones, TelegramBot, Payments, Business, Desk, Logs):
         return found["email"]
 
     def invites(self, account_id: str) -> list[dict]:
-        self._staff(account_id)
+        self._admin(account_id)
         now = time.time()
         return [
             {k: i.get(k) for k in ("id", "email", "note", "ts", "expires", "used_at")} | {"status": "expired" if i["status"] == "open" and now >= i["expires"] else i["status"]}
@@ -230,7 +184,7 @@ class Service(SitePhones, TelegramBot, Payments, Business, Desk, Logs):
         ]
 
     def cancel_invite(self, account_id: str, invite_id: str) -> None:
-        self._staff(account_id)
+        self._admin(account_id)
         with self._locks["invite"]:
             found = self.store.get("invite", invite_id)
             if not found or found["status"] != "open":
@@ -238,7 +192,7 @@ class Service(SitePhones, TelegramBot, Payments, Business, Desk, Logs):
             self.store.put("invite", {**found, "status": "cancelled"}, 90 * 86400)
 
     # ---------------------------------------------------------------- signing in
-    def _open_account(self, email: str, password: str, name: str, device: str, staff: bool, phone: str, proved: bool) -> tuple[str, str, str]:
+    def _open_account(self, email: str, password: str, name: str, device: str, phone: str, proved: bool) -> tuple[str, str, str]:
         account_id, recovery = secrets.token_hex(8), self._recovery()
         try:
             self.store.create("email", {"id": digest(email), "account": account_id, "kind": "email", "ts": time.time()})
@@ -249,12 +203,10 @@ class Service(SitePhones, TelegramBot, Payments, Business, Desk, Logs):
             {
                 "id": "account", "email": email, "name": name, "password": hash_password(password),
                 "recovery": recovery_hash(recovery), "plan": self.cfg.trial_plan, "trial": True,
-                "created": time.time(), "failed": 0, "locked_until": 0, "staff": staff,
+                "created": time.time(), "failed": 0, "locked_until": 0,
                 "phone": phone, **({f"{k}_ok": time.time() for k, on in self.codes.live().items() if on} if proved else {}),
             },
         )
-        if staff:
-            self.store.put("system", {"id": "staff", "account": account_id})
         return *self._new_session(account_id, device, proved), recovery
 
     @staticmethod
@@ -274,7 +226,7 @@ class Service(SitePhones, TelegramBot, Payments, Business, Desk, Logs):
             self.store.put("email", {**found, "kind": "email", "ts": account["created"]})
         return (found["account"], account) if account else None
 
-    def _new_session(self, account_id: str, device: str = "", proved: bool = False, trust: str = "", recent: bool = False) -> tuple[str, str]:
+    def _new_session(self, account_id: str, device: str = "", proved: bool = False, trust: str = "", recent: bool = False, admin: bool = False) -> tuple[str, str]:
         """(session token, device token). `proved`: the codes were right just now, so this device is known from here on.
         `recent`: everything that can be asked was given just now, without codes by email or mobile."""
         sid, secret, now, known = secrets.token_hex(8), secrets.token_urlsafe(32), time.time(), ""
@@ -284,8 +236,8 @@ class Service(SitePhones, TelegramBot, Payments, Business, Desk, Logs):
             known = f"{account_id}.{trust}.{key}"
         self.store.put(
             acct(account_id),
-            {"id": f"session-{sid}", "kind": "session", "ts": now, "seen": now, "device": device, "hash": digest(secret), "trust": trust, "proved": now if proved or recent else 0},
-            SESSION_SECONDS,
+            {"id": f"session-{sid}", "kind": "session", "ts": now, "seen": now, "device": device, "hash": digest(secret), "trust": trust, "proved": now if proved or recent else 0, **({"admin": True} if admin else {})},
+            ADMIN_SECONDS if admin else SESSION_SECONDS,
         )
         return f"{account_id}.{sid}.{secret}", known
 
@@ -298,6 +250,8 @@ class Service(SitePhones, TelegramBot, Payments, Business, Desk, Logs):
     @staticmethod
     def _addresses(account: dict) -> dict[str, str]:
         """Where codes go. A mobile counts only once it is proved, or a mistyped one would shut the owner out."""
+        if account.get("admin"):  # always the authenticator
+            return {"email": "", "phone": ""}
         return {"email": account["email"], "phone": account.get("phone", "") if account.get("phone_ok") else ""}
 
     def _tell(self, email: str, subject: str, text: str, theirs: bool = True) -> None:
@@ -449,7 +403,7 @@ class Service(SitePhones, TelegramBot, Payments, Business, Desk, Logs):
         with self._locks[account_id]:
             account = self._account(account_id)
             if account.get("totp"):
-                raise Problem("The second step is already on.")
+                raise Problem("The extra sign-in lock is on already.")
             account["totp_new"] = totp.new_secret()
             self.store.put(acct(account_id), account)
         return {"secret": account["totp_new"], "url": totp.address(account["totp_new"], account["email"], self.cfg.product_name)}
@@ -487,11 +441,13 @@ class Service(SitePhones, TelegramBot, Payments, Business, Desk, Logs):
             self.store.delete(acct(account_id), f"trust-{trust}")
         self.logout(account_id, which)
 
-    def session(self, token: str) -> tuple[str, str] | None:
-        """(account id, session id) for a valid session cookie."""
+    def session(self, token: str, admin: bool = False) -> tuple[str, str] | None:
+        """(account id, session id) for a valid session cookie. Admin and customer sessions never stand in for each other."""
         m = re.fullmatch(r"([0-9a-f]{16})\.([0-9a-f]{16})\.([\w-]{20,80})", token or "", re.ASCII)
         doc = m and self.store.get(acct(m[1]), f"session-{m[2]}")
         if not doc or not hmac.compare_digest(doc["hash"], digest(m[3])):
+            return None
+        if bool(doc.get("admin")) != admin or admin and time.time() - doc["ts"] > ADMIN_SECONDS:
             return None
         if time.time() - doc.get("seen", 0) > 3600:  # an hour is exact enough, and saves writes
             self.store.put(acct(m[1]), {**doc, "seen": time.time()}, SESSION_SECONDS)
@@ -569,8 +525,6 @@ class Service(SitePhones, TelegramBot, Payments, Business, Desk, Logs):
                 self._drop_devices(site)
             for key in [k for k in self._due if k[0] == account_id]:
                 self._forget(key)
-            if account.get("staff"):
-                self.store.delete("system", "staff")  # the setup code works again
             self.store.delete("email", digest(account["email"]))
             self.store.drop(acct(account_id))
 
@@ -622,7 +576,7 @@ class Service(SitePhones, TelegramBot, Payments, Business, Desk, Logs):
             )
         return site_id
 
-    def edit_site(self, account_id: str, site_id: str, name: str | None = None, pause: int | None = None) -> None:
+    def edit_site(self, account_id: str, site_id: str, name: str | None = None, pause: int | None = None, no_zones: bool | None = None) -> None:
         with self._locks[account_id]:
             site = self._site(account_id, site_id)
             if name is not None:
@@ -633,6 +587,8 @@ class Service(SitePhones, TelegramBot, Payments, Business, Desk, Logs):
                 if pause and pause not in PAUSES:
                     raise Problem("Choose one of the offered pause lengths.")
                 site["paused_until"] = time.time() + pause * 60 if pause else 0
+            if no_zones is not None:
+                site["no_zones"] = no_zones  # the guide then no longer asks for one
             self.store.put(acct(account_id), site)
 
     def _drop_devices(self, site: dict) -> None:
@@ -1104,7 +1060,8 @@ class Service(SitePhones, TelegramBot, Payments, Business, Desk, Logs):
             if not site["contacts"] and not self.store.list(acct(account_id), "push", limit=1):
                 raise Problem("Add a person to alert first, or switch on alarms on this phone.")
             now = time.time()
-            a = self._new_alert(account_id, site_id, site, "alert-" + secrets.token_hex(12), now, "open", now, camera="Test camera", species="leopard", test=True)
+            a = self._new_alert(account_id, site_id, site, "alert-" + secrets.token_hex(12), now, "open", now, camera="Test camera", species="person", test=True)
+            self.store.put(acct(account_id), {**site, "tested": now})
         return a["id"]
 
     def _next_step(self, account_id: str, a: dict, site: dict, now: float, after: int = 0) -> bool:
@@ -1358,15 +1315,14 @@ class Service(SitePhones, TelegramBot, Payments, Business, Desk, Logs):
                 {
                     "id": s["id"].removeprefix("site-"), "name": s["name"], "timezone": s["timezone"],
                     "paused_until": s["paused_until"] if s["paused_until"] > now else 0,
-                    "contacts": s["contacts"], "devices": devices, "cameras": sorted(cameras, key=lambda c: c["since"]),
+                    "tested": s.get("tested", 0), "no_zones": bool(s.get("no_zones")), "contacts": s["contacts"], "devices": devices, "cameras": sorted(cameras, key=lambda c: c["since"]),
                 }
             )
         return {
             "now": now,
-            "account": {"name": account["name"], "email": account["email"], "plan": account["plan"], "trial": account["trial"], "two_step": bool(account.get("totp")), "staff": bool(account.get("staff")),
+            "account": {"name": account["name"], "email": account["email"], "plan": account["plan"], "trial": account["trial"], "two_step": bool(account.get("totp")), "free": bool(account.get("free")), "created": account["created"],
                         "phone": account.get("phone", ""), "email_ok": bool(account.get("email_ok")), "phone_ok": bool(account.get("phone_ok"))},
             "plan": {**self._plan(account), **self.price(self._plan(account))}, "billing": self.billing(account, now), "payments": self.store.list(acct(account_id), "payment", limit=12),
-            "needs_setup": self.needs_setup(),
             "usage": {"alerts": self._usage(account_id)["alerts"], "cameras": self._active_cameras(self._sites(account_id))},
             "sites": sites,
             "alerts": self.alerts(account_id),

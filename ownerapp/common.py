@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import hashlib
+import hmac
+import os
+import re
 
 
 class Problem(Exception):
@@ -25,3 +28,26 @@ def digest(text: str) -> str:
 
 def acct(account_id: str) -> str:
     return f"a:{account_id}"
+
+
+def hash_password(password: str) -> str:
+    salt = os.urandom(16)
+    got = hashlib.scrypt(password.encode(), salt=salt, n=2**14, r=8, p=1, dklen=32)
+    return f"{salt.hex()}${got.hex()}"
+
+
+def check_password(password: str, stored: str) -> bool:
+    salt, want = stored.split("$")
+    got = hashlib.scrypt(password.encode(), salt=bytes.fromhex(salt), n=2**14, r=8, p=1, dklen=32)
+    return hmac.compare_digest(got.hex(), want)
+
+
+EMAIL = r"[^@\s]+@[^@\s]+\.[^@\s]+"
+
+
+def clean_phone(text: str) -> str:
+    """+91 form, or empty when it is not a mobile number."""
+    phone = re.sub(r"[\s()-]", "", text)
+    if re.fullmatch(r"0?[6-9]\d{9}", phone, re.ASCII):
+        phone = "+91" + phone[-10:]
+    return phone if re.fullmatch(r"\+[1-9]\d{7,14}", phone, re.ASCII) else ""

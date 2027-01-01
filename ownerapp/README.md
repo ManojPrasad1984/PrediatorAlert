@@ -10,7 +10,12 @@ python -m ownerapp            # http://localhost:8080, data in data/ownerapp.db
 
 `/demo` shows the app on made-up data. Tests: `python -m pytest tests/test_ownerapp.py`.
 
-* **Our own area** (Business, only for our account, needs a second sign-in step): `admin.py` settings, `desk.py` customers,
+* **Super admin** (`superadmin.py`, page `/admin`): one account for the business, apart from all customers, with a user name, a
+  password and always an authenticator code, own cookie, 12 hours. The server's setup code opens it once; there is no default.
+  Ways back: two of password, authenticator and recovery code, or `NEW_CODE=1 bash ownerapp.sh`, which makes a new setup
+  code for a new admin in place of the old one. Before 2027-01-01 a customer account had this role (`staff`); the server turns
+  that one into a normal account that is free of charge.
+* **The admin's area:** `admin.py` settings, `desk.py` customers,
   reports and forecast, `logs.py` app health. Providers, keys, plans, prices, GST and payment are changed there and work at
   once. What is saved there goes over the environment variables (`settings.py`, `WATCHDOG_<NAME>`). Keys are encrypted with
   `WATCHDOG_CONFIG_KEY`, which `deploy/azure/ownerapp.sh` makes and keeps; if it is lost, the keys must be typed again.
@@ -23,7 +28,7 @@ python -m ownerapp            # http://localhost:8080, data in data/ownerapp.db
 * **What we see of a customer:** name, email, plan, numbers, site phones and their problems. Not: photos, mobile numbers, the
   people who are alerted. Every step we take is written down. Pausing a customer stops all their alerts.
 * **Logs** hold kinds of errors and places in the code, scrubbed of addresses, numbers and keys; 30 days, phone statistics 90,
-  at most 300 different entries a day. `GET /v1/summary` with the key from Business, Settings gives reports and logs
+  at most 300 different entries a day. `GET /v1/summary` with the key from the admin's Settings gives reports and logs
   without names, read only.
 * **The site phone is set up here** (`phones.py`, contract in the project's `site-api.md`, version 2): recorder, cameras, hours,
   tests, stop and start. The phone applies it and shows whether it has. A recorder's password is sealed in the owner's browser
@@ -36,14 +41,14 @@ python -m ownerapp            # http://localhost:8080, data in data/ownerapp.db
   `WATCHDOG_WAKE_BASE=off` switches it off), otherwise at the next report.
 * **Before real calls are switched on,** check that a contact's number belongs to someone who agreed to be called. Until
   then keep `WATCHDOG_SIGNUP_CODE` set, or a stranger could open an account and make the server call anybody.
-* **Accounts:** the setup code opens our own first account, once. That account invites customers: one link each, single use,
+* **Accounts:** the admin invites customers: one link each, single use,
   for one email, seven days. Sign-in can also need an authenticator code.
 * **Codes by email and mobile** (`codes.py`) are asked for opening an account, a new device, a forgotten password, changing
   password, email, mobile or authenticator, linking, replacing or unlinking a site phone, and deleting a site or the account.
   Not for daily use and not for answering alerts. Codes given once count for ten minutes on that device. A recovery code can
   stand in for one of the two, and is then replaced. A kind without a sender is in test mode and is not asked for.
   Without mobile codes, the free authenticator app takes their place once the owner has switched it on.
-  Set up in Business, Settings (or `deploy/azure/codes.sh`). Mobile senders (`WATCHDOG_PHONE_CODES`): `telegram` (free), `messagecentral` (says it needs no
+  Set up in the admin's Settings (or `deploy/azure/codes.sh`). Mobile senders (`WATCHDOG_PHONE_CODES`): `telegram` (free), `messagecentral` (says it needs no
   DLT registration of ours), `twilio-verify`, or `call`, `sms`, `whatsapp` for our own text, which for SMS in India needs
   a registered business, DLT and an approved template. All customers together: `WATCHDOG_PHONE_CODES_PER_DAY`.
 * **Customers are kept apart** by storing each in a partition of their own, chosen from the session or phone key and never

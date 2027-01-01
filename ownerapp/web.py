@@ -18,11 +18,12 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Redirect
 from pydantic import BaseModel, Field, ValidationError
 
 from ownerapp import __version__
-from ownerapp.service import PAUSES, SESSION_SECONDS, NotFound, Problem, Service, Worker, label
+from ownerapp.service import PAUSES, SESSION_SECONDS, TRUST_SECONDS, NotFound, Problem, Service, Worker, label
 from ownerapp.settings import Settings
 
 WEB = Path(__file__).parent / "web"
 COOKIE = "watchdog"
+DEVICE_COOKIE = "watchdog_device"  # says that the codes were given on this device before; worth nothing without the password
 MAX_PHOTO_BYTES = 2_000_000
 MAX_BODY = 3 * MAX_PHOTO_BYTES + 100_000
 TYPES = {".js": "text/javascript", ".css": "text/css", ".svg": "image/svg+xml", ".png": "image/png", ".jpg": "image/jpeg", ".woff2": "font/woff2", ".webmanifest": "application/manifest+json"}
@@ -35,6 +36,7 @@ class Signup(BaseModel):
     email: Text
     password: Text
     name: Short
+    phone: Annotated[str, Field(max_length=25)] = ""
     code: Short = ""
     invite: Annotated[str, Field(max_length=120)] = ""
 
@@ -64,13 +66,32 @@ class LinkFor(BaseModel):
 
 class Reset(BaseModel):
     email: Text
-    recovery: Short
+    recovery: Short = ""
     password: Text
 
 
 class Password(BaseModel):
     old: Text
     new: Text
+
+
+class Ticket(BaseModel):
+    ticket: Annotated[str, Field(min_length=20, max_length=80)]
+
+
+class Typed(Ticket):
+    email: Annotated[str, Field(max_length=12)] = ""
+    phone: Annotated[str, Field(max_length=12)] = ""
+    recovery: Annotated[str, Field(max_length=40)] = ""
+
+
+class NewEmail(BaseModel):
+    email: Text
+    password: Text
+
+
+class NewPhone(BaseModel):
+    phone: Annotated[str, Field(max_length=25)]
 
 
 class Name(BaseModel):
@@ -266,9 +287,20 @@ def create_app(cfg: Settings | None = None, service: Service | None = None, work
 
     User = Annotated[tuple[str, str], Depends(user)]
 
-    def signed_in(token: str, body: dict | None = None) -> JSONResponse:
+    def fresh(request: Request) -> tuple[str, str]:
+        """For security steps: also the codes from email and mobile, unless given here in the last minutes."""
+        u = user(request)
+        svc.fresh(*u)
+        return u
+
+    Fresh = Annotated[tuple[str, str], Depends(fresh)]
+    Proof = Annotated[str, Header(alias="X-Ticket", max_length=80)]
+
+    def signed_in(token: str, known: str = "", body: dict | None = None) -> JSONResponse:
         response = JSONResponse({"ok": True, **(body or {})})
         response.set_cookie(COOKIE, token, max_age=SESSION_SECONDS, httponly=True, secure=secure, samesite="lax")
+        if known:
+            response.set_cookie(DEVICE_COOKIE, known, max_age=TRUST_SECONDS, httponly=True, secure=secure, samesite="strict", path="/api/login")
         return response
 
     def agent(request: Request) -> str:
@@ -282,15 +314,15 @@ def create_app(cfg: Settings | None = None, service: Service | None = None, work
     def config() -> dict:
         return {
             "product": cfg.product_name, "plans": cfg.plans, "invite": bool(cfg.signup_code), "setup": svc.needs_setup(), "pauses": PAUSES, "payments": "test", "site_app_url": cfg.site_app_url,
-            "live": {name: ch.live for name, ch in svc.channels.items()}, "push_key": svc.pusher.public,
+            "live": {name: ch.live for name, ch in svc.channels.items()}, "codes": svc.codes.live(), "push_key": svc.pusher.public,
             "app_first": cfg.app_first_seconds, "confirm": cfg.confirm_seconds, "retention": cfg.retention_days,
         }
 
     @app.post("/api/signup")
-    def signup(request: Request, b: Signup) -> JSONResponse:
+    def signup(request: Request, b: Signup, ticket: Proof = "") -> JSONResponse:
         limit.check("signup", who(request), 10, 3600)
-        token, recovery = svc.signup(b.email, b.password, b.name, b.code, b.invite, agent(request))
-        return signed_in(token, {"recovery": recovery})
+        token, known, recovery = svc.signup(b.email, b.password, b.name, b.code, b.invite, agent(request), b.phone, ticket)
+        return signed_in(token, known, {"recovery": recovery})
 
     @app.post("/api/invited")
     def invited(request: Request, b: Token) -> dict:
@@ -298,15 +330,26 @@ def create_app(cfg: Settings | None = None, service: Service | None = None, work
         return {"email": svc.invited_email(b.invite)}
 
     @app.post("/api/login")
-    def login(request: Request, b: Login) -> JSONResponse:
+    def login(request: Request, b: Login, ticket: Proof = "") -> JSONResponse:
         limit.check("login", who(request), 20, 600)
-        return signed_in(svc.login(b.email, b.password, b.code, agent(request)))
+        return signed_in(*svc.login(b.email, b.password, b.code, agent(request), request.cookies.get(DEVICE_COOKIE, ""), ticket))
 
     @app.post("/api/reset")
-    def reset(request: Request, b: Reset) -> JSONResponse:
+    def reset(request: Request, b: Reset, ticket: Proof = "") -> JSONResponse:
         limit.check("reset", who(request), 10, 3600)
-        token, recovery = svc.reset(b.email, b.recovery, b.password, agent(request))
-        return signed_in(token, {"recovery": recovery})
+        token, known, recovery = svc.reset(b.email, b.recovery, b.password, agent(request), ticket)
+        return signed_in(token, known, {"recovery": recovery})
+
+    @app.post("/api/verify")
+    def verify(request: Request, b: Typed) -> dict:
+        """The ticket is the key here: only who was asked for the codes has it."""
+        limit.check("verify", who(request), 40, 600)
+        return {"ok": True, **svc.verify(b.ticket, {"email": b.email, "phone": b.phone, "recovery": b.recovery})}
+
+    @app.post("/api/verify/again")
+    def verify_again(request: Request, b: Ticket) -> dict:
+        limit.check("verify-again", who(request), 20, 3600)
+        return {"failed": svc.codes.again(b.ticket)}
 
     @app.post("/api/logout")
     def logout(u: User) -> JSONResponse:
@@ -325,13 +368,24 @@ def create_app(cfg: Settings | None = None, service: Service | None = None, work
         svc.rename(u[0], b.name)
         return {"ok": True}
 
+    @app.post("/api/email")
+    def change_email(u: User, b: NewEmail, ticket: Proof = "") -> dict:
+        limit.check("two-step", u[0], 20, 600)
+        svc.change_email(*u, b.email, b.password, ticket)
+        return {"ok": True}
+
+    @app.post("/api/phone")
+    def change_phone(u: User, b: NewPhone, ticket: Proof = "") -> dict:
+        svc.change_phone(*u, b.phone, ticket)
+        return {"ok": True}
+
     @app.post("/api/password")
-    def password(u: User, b: Password) -> dict:
+    def password(u: Fresh, b: Password) -> dict:
         svc.change_password(*u, b.old, b.new)
         return {"ok": True}
 
     @app.post("/api/delete-account")
-    def delete_me(request: Request, u: User, b: DeleteMe) -> JSONResponse:
+    def delete_me(request: Request, u: Fresh, b: DeleteMe) -> JSONResponse:
         limit.check("login", who(request), 20, 600)
         svc.delete_account(u[0], b.password)
         response = JSONResponse({"ok": True})
@@ -353,7 +407,7 @@ def create_app(cfg: Settings | None = None, service: Service | None = None, work
         return {"ok": True}
 
     @app.post("/api/two-step/start")
-    def two_step_start(u: User) -> dict:
+    def two_step_start(u: Fresh) -> dict:
         found = svc.totp_start(u[0])
         return {"secret": found["secret"], "qr": segno.make(found["url"], error="m").svg_data_uri(scale=6, border=2, dark="#10231c", light="#fff")}
 
@@ -364,7 +418,7 @@ def create_app(cfg: Settings | None = None, service: Service | None = None, work
         return {"ok": True}
 
     @app.post("/api/two-step/off")
-    def two_step_off(u: User, b: DeleteMe) -> dict:
+    def two_step_off(u: Fresh, b: DeleteMe) -> dict:
         limit.check("two-step", u[0], 10, 600)
         svc.totp_off(u[0], b.password)
         return {"ok": True}
@@ -403,12 +457,12 @@ def create_app(cfg: Settings | None = None, service: Service | None = None, work
         return {"ok": True}
 
     @app.delete("/api/sites/{site}")
-    def delete_site(u: User, site: str) -> dict:
+    def delete_site(u: Fresh, site: str) -> dict:
         svc.delete_site(u[0], site)
         return {"ok": True}
 
     @app.post("/api/sites/{site}/link-code")
-    def link_code(u: User, site: str, b: LinkFor | None = None) -> dict:
+    def link_code(u: Fresh, site: str, b: LinkFor | None = None) -> dict:
         found = svc.link_code(u[0], site, b.replaces if b else "")
         return {**found, "qr": segno.make(found["url"], error="m").svg_data_uri(scale=6, border=2, dark="#10231c", light="#fff")}
 
@@ -418,7 +472,7 @@ def create_app(cfg: Settings | None = None, service: Service | None = None, work
         return {"id": svc.test_alert(u[0], site)}
 
     @app.delete("/api/sites/{site}/devices/{device}")
-    def remove_device(u: User, site: str, device: str) -> dict:
+    def remove_device(u: Fresh, site: str, device: str) -> dict:
         svc.remove_device(u[0], site, device)
         return {"ok": True}
 

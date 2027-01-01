@@ -50,6 +50,13 @@ class Settings:
     twilio_whatsapp_from: str = ""
     twilio_channels: str = "call"  # which of call,sms,whatsapp really go out; the rest stay in test mode
 
+    # Who sends mobile codes: messagecentral, twilio-verify, or our own text by call, sms or whatsapp. Empty = test mode.
+    phone_codes: str = ""
+    phone_codes_per_day: int = 200  # for all customers together, so that nobody can run up a bill
+    messagecentral_customer: str = ""
+    messagecentral_password: str = field(default="", repr=False)
+    twilio_verify_service: str = ""
+
     def __post_init__(self) -> None:
         self.public_url = self.public_url.rstrip("/")
         self.plans = json.loads(self.plans_json) if self.plans_json else PLANS

@@ -44,19 +44,27 @@ const toast = text => { const t = $('#toast'); t.textContent = text; t.classList
 
 // ------------------------------------------------------------ the server
 const server = {
-  async call(method, path, body) {
+  async call(method, path, body, ticket) {
     let r
     try {
-      r = await fetch('/api' + path, { method, headers: { 'X-WatchDog': '1', ...(body ? { 'Content-Type': 'application/json' } : {}) }, body: body && JSON.stringify(body) })
+      r = await fetch('/api' + path, { method, headers: { 'X-WatchDog': '1', ...(body ? { 'Content-Type': 'application/json' } : {}), ...(ticket ? { 'X-Ticket': ticket } : {}) }, body: body && JSON.stringify(body) })
     } catch { throw Object.assign(new Error('No connection. Check the internet and try again.'), { status: 0 }) }
     const data = await r.json().catch(() => ({}))
-    if (!r.ok) throw Object.assign(new Error(data.detail || 'That did not work. Please try again.'), { status: r.status, need: data.need })
+    if (!r.ok) throw Object.assign(new Error(data.detail || 'That did not work. Please try again.'), { ...data, status: r.status })
     return data
   },
   photo: (alert, n) => `/api/alerts/${alert.id}/photo/${n}`,
   still: (site, cam) => `/api/sites/${site.id}/cameras/${cam.id}/photo?v=${Math.round(cam.photo_at)}`,
 }
-const api = window.DEMO || server
+const api = { ...(window.DEMO || server) }, plain = api.call
+/** When the server wants the codes from email and mobile, this asks for them and then repeats the same request. */
+api.call = async (method, path, body, ticket) => {
+  try { return await plain(method, path, body, ticket) } catch (e) {
+    if (e.need !== 'verify') throw e
+    await prove(e)
+    return api.call(method, path, body, e.ticket)
+  }
+}
 const get = p => api.call('GET', p), post = (p, b) => api.call('POST', p, b)
 
 let made, C, S, siteId = store.get('site'), filter = 'all', older = [], noMore = false, seenAlarms = new Set(), installer = null, pushOn = false
@@ -144,6 +152,7 @@ const PAGES = {
         ${setup(s)}
         ${s.cameras.length ? h`<div class="wall" style="--n:${s.cameras.length < 5 ? s.cameras.length : [5, 6, 9].includes(s.cameras.length) ? 3 : 4}">${s.cameras.map(c => shot(s, c))}</div>` : ''}</div>
       <div class="band">${!S.push_devices && s.devices.length ? h`<div class="note row" style="margin-bottom:28px"><div style="flex:1 1 240px"><h3>Let this phone ring</h3><p class="small">The app alarm is free and comes first.</p></div><button class="btn small" data-do="push-on" data-key="push">Switch on alarms</button></div>` : ''}
+        ${S.account.phone_ok || !C.codes.phone ? '' : h`<div class="note row" style="margin-bottom:28px"><div style="flex:1 1 240px"><h3>Confirm your mobile</h3><p class="small">Then nobody can change your site without a code from it.</p></div><button class="btn small" data-do="change-phone" data-key="confirm-phone">Confirm</button></div>`}
         <div class="title"><div><h2>Latest at ${s.name}</h2></div><a class="btn small quiet" href="#alerts">All alerts</a></div>
         ${recent.length ? h`<ul class="list">${recent.map(row)}</ul>` : h`<div class="empty"><h3>Nothing seen yet</h3><p class="soft">Sightings show up here with a photo, the time and who was told.</p></div>`}</div>`
   },
@@ -210,13 +219,16 @@ const PAGES = {
       <section class="set"><h2>Account</h2>
         ${line('Plan', `${plan().name}${S.account.trial ? ', trial' : ''}`, h`<a class="btn small quiet" href="#plan">See plans</a>`)}
         ${line('Another site', 'A second resort, house or truck.', b('add-site', 'Add a site'))}
-        ${line(S.account.name, S.account.email, b('rename-me', 'Change name'), b('password', 'Change password'))}
+        ${line(S.account.name, 'Shown when you answer an alert.', b('rename-me', 'Change name'), b('password', 'Change password'))}
+        ${line('Email', `${S.account.email}. ${proof('email')}`, C.codes.email && !S.account.email_ok ? b('confirm-email', 'Confirm') : '', b('change-email', 'Change'))}
+        ${line('Mobile number', `${S.account.phone || 'None yet'}. ${proof('phone')}`, b('change-phone', S.account.phone ? C.codes.phone && !S.account.phone_ok ? 'Confirm or change' : 'Change' : 'Add'))}
         ${line('Second sign-in step', S.account.two_step ? 'On. Signing in also needs a code from your authenticator app.' : 'Off. Switch it on, so that a stolen password is not enough.', b(S.account.two_step ? 'two-off' : 'two-on', S.account.two_step ? 'Switch off' : 'Switch on'))}
-        ${line('Signed-in devices', 'New laptop or mobile? Just sign in there. Sign out the old one here.', b('devices', 'See devices'))}
+        ${line('Signed-in devices', 'New laptop or mobile? Sign in there, and sign out the old one here.', b('devices', 'See devices'))}
         ${line('Sign out', 'This phone stops ringing until you sign in again.', b('logout', 'Sign out'))}
         ${line('Delete account', 'Removes everything we store about you, at once.', b('delete-me', 'Delete'))}</section></div>`
   },
 }
+const proof = k => S.account[k + '_ok'] ? C.codes[k] ? 'Confirmed. It gets a code for every security step.' : 'Confirmed.' : !C.codes[k] ? `Test mode: codes by ${KIND[k]} are not connected yet, so none are asked.` : 'Not confirmed yet.'
 const needSite = title => h`<div class="band"><h1>${title}</h1><div class="empty" style="margin-top:22px"><h3>Name your site first</h3><p class="soft">Your resort, house or truck yard.</p><button class="btn" data-do="add-site">Name it</button></div></div>`
 
 const STATUS = { open: ['Waiting', 'fire'], unanswered: ['Nobody answered', 'fire'], confirmed: ['Real', 'good'], false: ['False alarm', ''], paused: ['During a pause', ''], info: ['Message', ''] }
@@ -244,6 +256,40 @@ function ask(title, fields, button, send, opts = {}) {
   sheet(title, h`<form data-form="sheet">${fields}<p class="err" role="alert"></p><button class="btn wide ${opts.fire ? 'fire' : ''}">${button}</button></form>${opts.after || ''}`)
 }
 const val = s => flat(s) // for use inside attribute strings
+
+const KIND = { email: 'email', phone: 'mobile' }
+/** The dialog for the codes. Resolves when they were right, rejects when it is closed. */
+function prove(e) {
+  return new Promise((resolve, reject) => {
+    const d = $('#verify'), kinds = Object.keys(e.to), both = kinds.length > 1
+    let passed = false, wait = 60, timer
+    const where = k => e.to[k] ? `${KIND[k]} ${e.to[k]}` : KIND[k]
+    const problem = failed => kinds.map(k => failed[k] && h`<p class="note fire small" data-failed="${k}"><b>Code to your ${KIND[k]}:</b> ${failed[k]}</p>`)
+    d.innerHTML = h`<div class="sheet"><header><h2 id="verify-title">${e.two_of ? 'Type two codes' : both ? 'Type both codes' : 'Type the code'}</h2><button class="x" data-do="verify-close" aria-label="Close">${icon('x')}</button></header>
+      <p>${e.two_of ? 'If this account exists, we have sent a code to its ' + kinds.map(k => KIND[k]).join(' and its ') + '. Fill in any two of these.' : `We sent a code to your ${kinds.map(where).join(' and your ')}.`} This keeps your account yours.</p>
+      ${e.sample ? h`<p class="note small">${e.sample}</p>` : ''}<div id="v-failed">${problem(e.failed)}</div>
+      <form data-form="verify">${kinds.map(k => h`<label class="f" for="v-${k}">Code from your ${KIND[k]}<input class="digits" id="v-${k}" name="${k}" inputmode="numeric" autocomplete="${k === 'phone' ? 'one-time-code' : 'off'}" maxlength="8" placeholder="000000"></label>`)}
+      ${e.recovery ? h`<label class="f" for="v-recovery" id="v-rescue" ${e.two_of ? '' : raw('hidden')}>Recovery code<small>You saved it when you opened the account.${e.two_of ? '' : ' Leave the code you can’t get empty.'}</small><input id="v-recovery" name="recovery" maxlength="30" autocomplete="off" autocapitalize="characters" placeholder="ABCD-EFGH-JKLM-NPQR"></label>` : ''}
+      <p class="err" role="alert"></p><button class="btn wide">Continue</button></form>
+      <div class="row" style="gap:0 22px"><button class="link" data-do="verify-again" disabled>Send again</button>${e.recovery && !e.two_of ? h`<button class="link" data-do="verify-rescue">${both ? 'Lost this mobile or email?' : 'No access to it?'}</button>` : ''}</div></div>`
+    const again = $('[data-do=verify-again]', d)
+    const count = () => { again.textContent = wait > 0 ? `Send again in ${wait} s` : 'Send again'; again.disabled = wait > 0; wait-- }
+    count(); timer = setInterval(count, 1000)
+    const done = list => (list || []).forEach(k => { const i = $('#v-' + k, d); if (i) { i.readOnly = true; i.value = ''; i.placeholder = 'Right' } })
+    ACTIONS['verify-close'] = () => d.close()
+    ACTIONS['verify-rescue'] = () => { $('#v-rescue').hidden = false; $('#v-recovery').focus() }
+    ACTIONS['verify-again'] = async () => { const x = await post('/verify/again', { ticket: e.ticket }); $('#v-failed').innerHTML = h`${problem(x.failed)}`; wait = 60; if (!Object.keys(x.failed).length) toast('New codes are on their way.') }
+    forms.verify = async v => {
+      let x
+      try { x = await post('/verify', { ticket: e.ticket, email: v.email || '', phone: v.phone || '', recovery: v.recovery || '' }) } catch (err) { done(err.done); throw err }
+      passed = true
+      if (!x.recovery) return d.close()
+      d.innerHTML = h`<div class="sheet"><h2 id="verify-title">Save your new recovery code</h2><p>The old one is used up. Take a screenshot or write this one down.</p><p class="recovery">${x.recovery}</p><p class="small soft">If you lost your mobile, now enter your new number under Settings, Mobile number.</p><button class="btn wide" data-do="verify-close">I have saved it</button></div>`
+    }
+    d.onclose = () => { clearInterval(timer); d.innerHTML = ''; passed ? resolve() : reject(new Error('Stopped. Nothing was changed.')) }
+    d.showModal(); $('input', d).focus()
+  })
+}
 
 async function openAlert(id) {
   let a
@@ -351,6 +397,9 @@ const ACTIONS = {
   },
   'rename-me': () => ask('Your name', field('name', 'Name', `required maxlength="100" value="${val(S.account.name)}"`, 'Shown when you answer an alert.'), 'Save', v => api.call('PATCH', '/me', { name: v.name })),
   password: () => ask('Change password', h`${field('old', 'Present password', 'type="password" required autocomplete="current-password"')}${field('new', 'New password', 'type="password" required minlength="10" autocomplete="new-password"', 'At least 10 characters.')}`, 'Change it', v => post('/password', { old: v.old, new: v.new })),
+  'change-email': () => ask('Change your email', h`${field('email', 'New email', 'type="email" required maxlength="200" autocomplete="email"', C.codes.email ? 'We send a code to it.' : 'Test mode: we can’t check it yet, so type it with care. You sign in with it.')}${field('password', 'Your password', 'type="password" required autocomplete="current-password"')}`, 'Change it', v => post('/email', { email: v.email, password: v.password })),
+  'confirm-email': () => ask('Confirm your email', field('password', 'Your password', 'type="password" required autocomplete="current-password"', `We send a code to ${S.account.email}.`), 'Send the code', v => post('/email', { email: S.account.email, password: v.password })),
+  'change-phone': () => ask('Your mobile number', field('phone', 'Mobile number', `type="tel" inputmode="tel" required maxlength="25" autocomplete="tel" placeholder="98765 43210" value="${val(S.account.phone)}"`, C.codes.phone ? 'We send a code to it.' : 'Test mode: saved, but not checked yet.'), 'Save', v => post('/phone', { phone: v.phone })),
   async logout() { if (window.DEMO) return toast('Not part of the demo.'); await pushOff(true); await post('/logout'); S = null; door() },
   'delete-me': () => ask('Delete your account?', h`<p>All sites, cameras, people and alerts are deleted, and the site phones stop reporting. It cannot be undone.</p>${field('password', 'Your password', 'type="password" required autocomplete="current-password"')}`, 'Delete everything', async v => { await post('/delete-account', { password: v.password }); S = null; door() }, { fire: 1 }),
   sound: () => { siren(); setTimeout(quiet, 2500) },
@@ -426,18 +475,18 @@ async function door(mode, note = '') {
   const mail = field('email', 'Email', `type="email" required maxlength="200" autocomplete="username" ${guest ? `readonly value="${val(guest)}"` : ''}`)
   const M = {
     login: ['Sign in', h`${mail}${field('password', 'Password', 'type="password" required autocomplete="current-password"')}<div id="step2" hidden>${field('code', '6-digit code', 'inputmode="numeric" autocomplete="one-time-code" maxlength="8"', 'From your authenticator app. Lost it? Use Forgot password with your recovery code.')}</div>`, 'Sign in', v => post('/login', v)],
-    signup: [guest ? 'Welcome. Open your account' : 'Open an account', h`${field('name', 'Your name', 'required maxlength="100" autocomplete="name"')}${mail}${field('password', 'Password', 'type="password" required minlength="10" autocomplete="new-password"', 'At least 10 characters.')}${!guest && C.setup ? field('code', 'Setup code', 'required maxlength="100" autocomplete="off"', 'For the first account, which then invites the customers.') : ''}`, 'Start the free trial', v => post('/signup', { ...v, invite: guest ? token : '' })],
-    reset: ['New password', h`${mail}${field('recovery', 'Recovery code', 'required maxlength="30" autocomplete="off" autocapitalize="characters" placeholder="ABCD-EFGH-JKLM-NPQR"', 'You saved it when you opened the account.')}${field('password', 'New password', 'type="password" required minlength="10" autocomplete="new-password"')}`, 'Set the new password', v => post('/reset', v)],
+    signup: [guest ? 'Welcome. Open your account' : 'Open an account', h`${field('name', 'Your name', 'required maxlength="100" autocomplete="name"')}${mail}${field('phone', 'Mobile number', 'type="tel" inputmode="tel" required maxlength="25" autocomplete="tel" placeholder="98765 43210"', C.codes.email && C.codes.phone ? 'We send a code to both your email and your mobile.' : '')}${field('password', 'Password', 'type="password" required minlength="10" autocomplete="new-password"', 'At least 10 characters.')}${!guest && C.setup ? field('code', 'Setup code', 'required maxlength="100" autocomplete="off"', 'For the first account, which then invites the customers.') : ''}`, 'Start the free trial', v => post('/signup', { ...v, invite: guest ? token : '' })],
+    reset: ['New password', h`${mail}${C.codes.email || C.codes.phone ? '' : field('recovery', 'Recovery code', 'required maxlength="30" autocomplete="off" autocapitalize="characters" placeholder="ABCD-EFGH-JKLM-NPQR"', 'You saved it when you opened the account.')}${field('password', 'New password', 'type="password" required minlength="10" autocomplete="new-password"')}`, 'Set the new password', v => post('/reset', v)],
   }[mode]
   forms.door = async v => {
     let r
     try { r = await M[3](v) } catch (e) { if (e.need === 'code') { const f = $('#step2'), first = f.hidden; f.hidden = false; $('input', f).focus(); if (first) e.message = '' } throw e }
     if (joining()) history.replaceState(null, '', '/')
     store.set('known', 1); await start()
-    if (r.recovery) sheet('Save this recovery code', h`<p>It is the only way back in if you forget your password. Take a screenshot or write it down.</p><p class="recovery">${r.recovery}</p><p class="small soft">We show it only now.</p><button class="btn wide" data-do="close">I have saved it</button>`)
+    if (r.recovery) sheet('Save this recovery code', h`<p>${C.codes.email || C.codes.phone ? 'It gets you back in when you lose your mobile or your email.' : 'It is the only way back in if you forget your password.'} Take a screenshot or write it down.</p><p class="recovery">${r.recovery}</p><p class="small soft">We show it only now.</p><button class="btn wide" data-do="close">I have saved it</button>`)
   }
   $('#app').innerHTML = h`<div class="door"><div class="scene">${SCENE}<p class="logo"><img src="${api.icon || '/icon.svg'}" alt="">${C.product}</p><div><h1>Know what is at your gate tonight</h1><p style="margin-top:10px;max-width:40ch">Your own cameras, watched all night. You are called when a leopard, a tiger or a stranger comes.</p></div></div>
-    <div class="form"><div><h2 style="font-size:30px">${M[0]}</h2>${note ? h`<p class="note">${note}</p>` : ''}<form data-form="door">${M[1]}<p class="err" role="alert"></p><button class="btn wide">${M[2]}</button></form>
+    <div class="form"><div><h2 style="font-size:30px">${M[0]}</h2>${note ? h`<p class="note">${note}</p>` : ''}${mode === 'signup' && !(C.codes.email && C.codes.phone) ? h`<p class="note small"><b>Test mode:</b> ${['email', 'phone'].filter(k => !C.codes[k]).map(k => KIND[k]).join(' and ')} codes are not connected yet, so we don’t check ${C.codes.email || C.codes.phone ? 'that one' : 'them'}.</p>` : ''}<form data-form="door">${M[1]}<p class="err" role="alert"></p><button class="btn wide">${M[2]}</button></form>
     <div class="row" style="gap:0 22px">${mode !== 'login' ? h`<button class="link" data-do="mode" data-id="login">I have an account</button>` : h`${guest || open ? h`<button class="link" data-do="mode" data-id="signup">Open an account</button>` : ''}<button class="link" data-do="mode" data-id="reset">Forgot password</button>`}<a class="link" href="/demo">Look around first</a></div></div></div></div>`
 }
 

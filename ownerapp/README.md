@@ -18,9 +18,16 @@ python -m ownerapp            # http://localhost:8080, data in data/ownerapp.db
   then keep `WATCHDOG_SIGNUP_CODE` set, or a stranger could open an account and make the server call anybody.
 * **Accounts:** the setup code opens our own first account, once. That account invites customers: one link each, single use,
   for one email, seven days. It cannot see a customer's sites. Sign-in can also need an authenticator code.
+* **Codes by email and mobile** (`codes.py`) are asked for opening an account, a new device, a forgotten password, changing
+  password, email, mobile or authenticator, linking, replacing or unlinking a site phone, and deleting a site or the account.
+  Not for daily use and not for answering alerts. Codes given once count for ten minutes on that device. A recovery code can
+  stand in for one of the two, and is then replaced. A kind without a sender is in test mode and is not asked for.
+  `deploy/azure/codes.sh` sets the senders up. Mobile senders (`WATCHDOG_PHONE_CODES`): `messagecentral` (says it needs no
+  DLT registration of ours), `twilio-verify`, or `call`, `sms`, `whatsapp` for our own text, which for SMS in India needs
+  a registered business, DLT and an approved template. All customers together: `WATCHDOG_PHONE_CODES_PER_DAY`.
 * **Customers are kept apart** by storing each in a partition of their own, chosen from the session or phone key and never
   from the request. `test_every_address_refuses_another_customer` walks every route, also ones added later.
-* **Not done yet:** proof that a customer owns their email address (needs an email provider), encrypting the
+* **Not done yet:** a first code through each real sender, encrypting the
   authenticator keys with a key kept outside the database, and an outside security test.
 * **One process only.** Locks are in memory, so never run two copies on one database.
 * **A free server sleeps.** Phones report hourly, a job wakes the app hourly, and during an alert the app keeps itself awake.

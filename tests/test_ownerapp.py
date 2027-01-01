@@ -5,8 +5,9 @@ import time
 import pytest
 from fastapi.testclient import TestClient
 
-from ownerapp import push, totp
-from ownerapp.channels import DryChannel
+from ownerapp import codes, push, totp
+from ownerapp.channels import DryChannel, build_channels
+from ownerapp.codes import OwnCode
 from ownerapp.service import Service, in_hours
 from ownerapp.settings import Settings
 from ownerapp.store import CosmosStore, SqliteStore
@@ -237,6 +238,280 @@ def test_signed_in_devices(owner, svc):
     assert phone.get("/api/state").status_code == 401 and len(owner.get("/api/sessions").json()["sessions"]) == 1
 
 
+class FakeSms:
+    """A provider that makes and checks its own codes, like the real ones."""
+
+    own, down = False, False
+
+    def __init__(self):
+        self.sent = []
+
+    def send(self, to, code):
+        if self.down:
+            raise RuntimeError("down")
+        self.sent.append((to, f"{len(self.sent) + 111111}"))
+        return str(len(self.sent) - 1)
+
+    def check(self, ref, to, code):
+        return self.sent[int(ref)] == (to, code)
+
+
+class LiveMail(DryChannel):
+    live = True
+
+    def code(self):
+        return next(m.subject[:6] for m in reversed(self.sent) if "is your" in m.subject)
+
+
+@pytest.fixture
+def live(svc):
+    return go_live(svc)
+
+
+def go_live(svc):
+    mail, sms = LiveMail(), FakeSms()
+    svc.channels["email"] = mail
+    svc.codes.senders = {"email": OwnCode(mail, "email", "WatchDog"), "phone": sms}
+    svc.codes.pool = svc.pool
+    return mail, sms
+
+
+ME = {"email": "a@b.in", "password": "long enough", "name": "Asha", "phone": "98765 43210"}
+
+
+def prove(c, r, **typed):
+    assert r.status_code == 403 and r.json()["need"] == "verify", r.text
+    got = c.post("/api/verify", json={"ticket": r.json()["ticket"], **typed})
+    return got, {"X-Ticket": r.json()["ticket"]}
+
+
+def join(svc, live):
+    mail, sms = live
+    c = door(svc)
+    r = c.post("/api/signup", json=ME)
+    assert r.json()["to"] == {"email": "a•••@b.in", "phone": "•••• 3210"}
+    assert mail.code() not in r.text and sms.sent[-1][1] not in r.text  # never shown in the app
+    got, ticket = prove(c, r, email=mail.code(), phone=sms.sent[-1][1])
+    assert got.status_code == 200
+    assert c.post("/api/signup", json={**ME, "phone": "98765 43211"}, headers=ticket).status_code == 403  # proved for another number
+    r = c.post("/api/signup", json=ME, headers=ticket)
+    assert r.status_code == 200, r.text
+    c.recovery = r.json()["recovery"]
+    c.site = c.post("/api/sites", json={"name": "M"}).json()["id"]
+    return c
+
+
+def later(svc, c):
+    account, sid, _ = c.cookies["watchdog"].split(".")
+    svc.store.put(f"a:{account}", {**svc.store.get(f"a:{account}", f"session-{sid}"), "proved": 0})
+
+
+def test_codes_to_open_an_account_and_on_a_new_device(svc, live):
+    mail, sms = live
+    c = join(svc, live)
+    assert state(c)["account"]["phone_ok"] and state(c)["account"]["email_ok"]
+    # Known device: signing in again needs no codes
+    c.post("/api/logout")
+    sent = len(sms.sent)
+    assert c.post("/api/login", json=ME).status_code == 200 and len(sms.sent) == sent
+    # New device: both codes, one alone is not enough, and a wrong password sends nothing
+    new = door(svc)
+    assert new.post("/api/login", json={**ME, "password": "wrong"}).status_code == 401 and len(sms.sent) == sent
+    r = new.post("/api/login", json=ME)
+    texted = sms.sent[-1][1]
+    got, ticket = prove(new, r, email=mail.code())
+    assert got.status_code == 422 and got.json()["done"] == ["email"]
+    assert new.post("/api/login", json=ME, headers=ticket).status_code == 403
+    got, ticket = prove(new, r, phone=texted)
+    assert got.status_code == 200
+    assert new.post("/api/login", json={**ME, "password": "wrong"}, headers=ticket).status_code == 401
+    assert new.post("/api/login", json=ME, headers=ticket).status_code == 200
+    assert door(svc).post("/api/login", json=ME, headers=ticket).status_code == 403  # a ticket works once
+    assert "new device" in mail.sent[-2].subject
+    # Signed out from the other device: that one needs the codes again
+    other = next(x for x in c.get("/api/sessions").json()["sessions"] if not x["this"])
+    c.delete(f"/api/sessions/{other['id']}")
+    assert new.post("/api/login", json=ME).status_code == 403
+
+
+def test_codes_for_security_steps_but_not_for_daily_use(svc, live):
+    mail, sms = live
+    c = join(svc, live)
+    phone = link(c)  # codes were given a moment ago
+    beat(phone, "c1")
+    later(svc, c)
+    cam, device = state(c)["sites"][0]["cameras"][0]["id"], state(c)["sites"][0]["devices"][0]["id"]
+    sent = len(sms.sent)
+    assert c.patch(f"/api/sites/{c.site}/cameras/{cam}", json={"active": False}).status_code == 200
+    assert c.patch(f"/api/sites/{c.site}", json={"pause": 30}).status_code == 200
+    assert c.post(f"/api/sites/{c.site}/test-alert").status_code in (200, 422)
+    assert len(sms.sent) == sent
+    later(svc, c)
+    steps = [
+        ("DELETE", f"/api/sites/{c.site}/devices/{device}", None), ("POST", f"/api/sites/{c.site}/link-code", {}), ("DELETE", f"/api/sites/{c.site}", None),
+        ("POST", "/api/password", {"old": "long enough", "new": "long enough 2"}), ("POST", "/api/phone", {"phone": "9000000001"}),
+        ("POST", "/api/email", {"email": "n@b.in", "password": "long enough"}), ("POST", "/api/two-step/start", None), ("POST", "/api/delete-account", {"password": "long enough"}),
+    ]
+    for method, path, body in steps:
+        r = c.request(method, path, json=body)
+        assert r.status_code == 403 and r.json()["need"] == "verify", path
+    assert len(state(c)["sites"][0]["devices"]) == 1
+    got, _ = prove(c, r, email=mail.code(), phone=sms.sent[-1][1])
+    assert got.status_code == 200
+    assert c.delete(f"/api/sites/{c.site}/devices/{device}").status_code == 200
+    assert c.post("/api/delete-account", json={"password": "long enough"}).status_code == 200
+
+
+def test_lost_mobile(svc, live):
+    mail, sms = live
+    c = join(svc, live)
+    new = door(svc)
+    got, ticket = prove(new, new.post("/api/login", json=ME), email=mail.code(), recovery=c.recovery.lower())
+    assert got.status_code == 200
+    fresh = got.json()["recovery"]
+    assert fresh != c.recovery
+    assert new.post("/api/login", json=ME, headers=ticket).status_code == 200
+    r = new.post("/api/phone", json={"phone": "9000000001"})  # the new mobile gets the code, the old one is not needed
+    assert r.json()["to"] == {"phone": "•••• 0001"} and sms.sent[-1][0] == "+919000000001"
+    got, ticket = prove(new, r, recovery=fresh)
+    assert got.status_code == 422  # a new number is never taken over with a recovery code
+    got, ticket = prove(new, r, phone=sms.sent[-1][1])
+    assert new.post("/api/phone", json={"phone": "9000000001"}, headers=ticket).status_code == 200
+    assert state(new)["account"]["phone"] == "+919000000001"
+    got, _ = prove(door(svc), door(svc).post("/api/login", json=ME), email="000000", recovery=c.recovery)
+    assert got.status_code == 422  # the old recovery code is used up
+    # A recovery code stands in for one code, not for both
+    got, _ = prove(door(svc), door(svc).post("/api/login", json=ME), recovery=fresh)
+    assert got.status_code == 422
+
+
+def test_reset_needs_two_of_three(svc, live):
+    mail, sms = live
+    c = join(svc, live)
+    ask = {"email": "a@b.in", "password": "brand new one"}
+    for typed, ok in (({"email": 1}, 0), ({"recovery": 1}, 0), ({"email": 1, "phone": 1}, 1), ({"phone": 1, "recovery": 1}, 1)):
+        d = door(svc)
+        svc.codes.store.drop("code")
+        r = d.post("/api/reset", json=ask)
+        real = {"email": mail.code(), "phone": sms.sent[-1][1], "recovery": c.recovery}
+        got, ticket = prove(d, r, **{k: real[k] for k in typed})
+        assert got.status_code == (200 if ok else 422), typed
+        r = d.post("/api/reset", json=ask, headers=ticket)
+        assert r.status_code == (200 if ok else 403)
+        if ok:
+            c.recovery = r.json()["recovery"]
+    assert c.get("/api/state").status_code == 401
+    # An unknown address gets the same answer, and nothing is sent
+    sent = len(sms.sent), len(mail.sent)
+    a, b = (door(svc).post("/api/reset", json={**ask, "email": e}).json() for e in ("nobody@b.in", "a@b.in"))
+    assert {**a, "ticket": 0} == {**b, "ticket": 0}
+    assert (len(sms.sent), len(mail.sent)) == (sent[0] + 1, sent[1] + 1)
+    got = door(svc).post("/api/verify", json={"ticket": a["ticket"], "email": "123456", "recovery": "ABCD"})
+    assert got.status_code == 422
+
+
+def test_codes_cannot_be_guessed_or_flooded(svc, live):
+    mail, sms = live
+    c = join(svc, live)
+    new = door(svc)
+    r = new.post("/api/login", json=ME)
+    for _ in range(5):
+        assert prove(new, r, email="000000" if mail.code() != "000000" else "1")[0].status_code == 422
+    assert prove(new, r, email=mail.code(), phone=sms.sent[-1][1])[0].status_code == 429
+    ticket = {"ticket": r.json()["ticket"]}
+    old = mail.code()
+    assert new.post("/api/verify/again", json=ticket).json() == {"failed": {}}
+    if old != mail.code():
+        assert prove(new, r, email=old)[0].status_code == 422
+    assert prove(new, r, email=mail.code(), phone=sms.sent[-1][1])[0].status_code == 200
+    # A stranger who asks for resets can't use up what the owner needs
+    for _ in range(8):
+        door(svc).post("/api/reset", json={"email": "a@b.in", "password": "brand new one"})
+    assert len([1 for m in mail.sent if "is your" in m.subject]) <= 1 + 2 + 4
+    r = door(svc).post("/api/login", json=ME)
+    assert r.json()["failed"] == {}
+    svc.cfg.phone_codes_per_day = 0
+    assert "phone" in door(svc).post("/api/login", json=ME).json()["failed"]
+    svc.cfg.phone_codes_per_day = 200
+
+
+def test_provider_down_and_old_accounts_lock_nobody_out(owner, svc):
+    """An account from test mode: no proved mobile. Codes start later."""
+    mail, sms = go_live(svc)
+    assert owner.get("/api/state").status_code == 200
+    ask = {"email": "a@b.in", "password": "long enough"}
+    new = door(svc)
+    r = new.post("/api/login", json=ask)
+    assert list(r.json()["to"]) == ["email"]
+    got, ticket = prove(new, r, email=mail.code())
+    assert new.post("/api/login", json=ask, headers=ticket).status_code == 200
+    r = owner.post("/api/phone", json={"phone": "9876543210"})
+    prove(owner, r, email=mail.code())
+    r = owner.post("/api/phone", json={"phone": "9876543210"})
+    _, ticket = prove(owner, r, phone=sms.sent[-1][1])
+    assert owner.post("/api/phone", json={"phone": "9876543210"}, headers=ticket).status_code == 200
+    sms.down = True
+    r = door(svc).post("/api/login", json=ask)
+    assert "phone" in r.json()["failed"]
+    assert prove(door(svc), r, email=mail.code(), recovery=owner.recovery)[0].status_code == 200
+
+
+def test_change_email(svc, live):
+    mail, sms = live
+    c = join(svc, live)
+    want = {"email": "new@b.in", "password": "long enough"}
+    assert c.post("/api/email", json={**want, "password": "no"}).status_code == 422
+    r = c.post("/api/email", json=want)
+    assert mail.sent[-1].email == "new@b.in"
+    _, ticket = prove(c, r, email=mail.code())
+    assert c.post("/api/email", json=want, headers=ticket).status_code == 200
+    assert mail.sent[-1].email == "a@b.in"  # the old address hears about it
+    c.post("/api/logout")
+    assert c.post("/api/login", json=ME).status_code == 401
+    assert c.post("/api/login", json={**ME, "email": "new@b.in"}).status_code == 200
+
+
+def test_authenticator_and_codes_together(svc, live):
+    mail, sms = live
+    c = join(svc, live)
+    key = c.post("/api/two-step/start").json()["secret"]
+    step = int(time.time()) // 30
+    assert c.post("/api/two-step/on", json={"code": totp.code_at(key, step - 1)}).status_code == 200
+    new = door(svc)
+    assert new.post("/api/login", json=ME).json()["need"] == "code"
+    full = {**ME, "code": totp.code_at(key, step)}
+    _, ticket = prove(new, new.post("/api/login", json=full), email=mail.code(), phone=sms.sent[-1][1])
+    assert new.post("/api/login", json=full, headers=ticket).status_code == 200
+
+
+def test_mobile_code_providers(monkeypatch):
+    asked = []
+
+    def fake(req):
+        asked.append((req.get_method(), req.full_url, req.data))
+        if "token" in req.full_url:
+            return {"status": 200, "token": "T"}
+        if req.full_url.endswith("/Verifications"):
+            return {"sid": "VE1", "status": "pending"}
+        if req.full_url.endswith("/VerificationCheck"):
+            return {"status": "approved" if b"Code=123456" in req.data else "pending"}
+        if "/send" in req.full_url:
+            return {"responseCode": 200, "data": {"verificationId": "77"}}
+        good = "code=123456" in req.full_url
+        return {"responseCode": 200 if good else 702, "data": {"verificationStatus": "VERIFICATION_COMPLETED" if good else ""}}
+
+    monkeypatch.setattr(codes, "_call", fake)
+    for p in (codes.MessageCentral("C1", "pw"), codes.TwilioVerify("AC", "tok", "VA1")):
+        ref = p.send("+919876543210", "")
+        assert ref and p.check(ref, "+919876543210", "123456") and not p.check(ref, "+919876543210", "654321")
+    assert any("mobileNumber=9876543210" in a[1] and a[0] == "POST" for a in asked)
+    with pytest.raises(codes.Problem):
+        codes.MessageCentral("C1", "pw").send("+14155550100", "")
+    # Half set up stays in test mode
+    for cfg, on in ((Settings(phone_codes="messagecentral"), False), (Settings(phone_codes="sms"), False), (Settings(phone_codes="messagecentral", messagecentral_customer="C", messagecentral_password="p"), True)):
+        assert bool(codes.build_senders(cfg, build_channels(cfg))["phone"]) is on
+
+
 def test_every_address_refuses_another_customer(owner, svc):
     """Walks all routes of the app, so a route added later is covered without anyone remembering to."""
     phone = link(owner)
@@ -248,6 +523,7 @@ def test_every_address_refuses_another_customer(owner, svc):
     ids = {"site": owner.site, "device": s["devices"][0]["id"], "camera": s["cameras"][0]["id"], "contact": person, "alert": alert, "session": session, "invite": "0" * 16, "n": "0"}
     bodies = {
         "answer": {"answer": "false"}, "edit_site": {"name": "Taken"}, "edit_camera": {"active": False}, "link_code": {"replaces": ids["device"]},
+        "change_email": {"email": "x@y.in", "password": "x"}, "change_phone": {"phone": "9876543210"},
         "add_contact": {"name": "T", "phone": "9876543210", "channels": ["sms"]}, "edit_contact": {"name": "T", "phone": "9876543210", "channels": ["sms"]},
     }
     b = door(svc)
@@ -255,7 +531,7 @@ def test_every_address_refuses_another_customer(owner, svc):
     b_site = b.post("/api/sites", json={"name": "B"}).json()["id"]
     nobody = door(svc)
     before = (state(owner)["sites"], state(owner)["alerts"])
-    open_to_all = {"/api/config", "/api/signup", "/api/login", "/api/reset", "/api/invited"}
+    open_to_all = {"/api/config", "/api/signup", "/api/login", "/api/reset", "/api/invited", "/api/verify", "/api/verify/again"}
     tried = 0
     for route in all_routes(owner.app):
         if not route.path.startswith("/api/"):

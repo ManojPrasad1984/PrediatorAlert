@@ -24,6 +24,7 @@ from zoneinfo import ZoneInfo
 
 from ownerapp import totp
 from ownerapp.channels import CHANNELS, Channel, Outgoing, build_channels
+from ownerapp.codes import Codes, Problem, build_senders, digest, recovery_hash
 from ownerapp.push import Gone, Pusher, allowed
 from ownerapp.settings import Settings
 from ownerapp.store import Exists, Store, build_store
@@ -31,6 +32,8 @@ from ownerapp.store import Exists, Store, build_store
 log = logging.getLogger(__name__)
 
 SESSION_SECONDS = 60 * 86400
+TRUST_SECONDS = 180 * 86400  # a device that gave the codes once is known for this long
+FRESH_SECONDS = 600  # after the codes, security steps on the same device need no new ones
 LINK_SECONDS = 15 * 60
 INVITE_DAYS = 7
 MIN_PASSWORD = 10
@@ -44,15 +47,6 @@ MAX_CONTACTS = 10
 MAX_CAMERAS_PER_SITE = 64
 
 
-class Problem(Exception):
-    """Something the person can put right. The text is shown to them."""
-
-    def __init__(self, text: str, status: int = 422, **extra: str):
-        super().__init__(text)
-        self.status = status
-        self.extra = extra  # goes into the answer, for the app to act on
-
-
 class NotFound(Problem):
     def __init__(self):
         super().__init__("Not found.", 404)
@@ -60,10 +54,6 @@ class NotFound(Problem):
 
 def label(species: str) -> str:
     return species.replace("_", " ").capitalize()
-
-
-def digest(text: str) -> str:
-    return hashlib.sha256(text.encode()).hexdigest()
 
 
 def hash_password(password: str) -> str:
@@ -83,6 +73,17 @@ _DUMMY = hash_password(secrets.token_hex(8))  # same work for unknown emails, so
 
 def acct(account_id: str) -> str:
     return f"a:{account_id}"
+
+
+EMAIL = r"[^@\s]+@[^@\s]+\.[^@\s]+"
+
+
+def clean_phone(text: str) -> str:
+    """+91 form, or empty when it is not a mobile number."""
+    phone = re.sub(r"[\s()-]", "", text)
+    if re.fullmatch(r"0?[6-9]\d{9}", phone, re.ASCII):
+        phone = "+91" + phone[-10:]
+    return phone if re.fullmatch(r"\+[1-9]\d{7,14}", phone, re.ASCII) else ""
 
 
 def in_hours(minute: int, start: int, end: int) -> bool:
@@ -109,31 +110,50 @@ class Service:
             system = self.store.get("system", "keys")
         self._link_secret = system["links"].encode()
         self.pusher = Pusher(system["vapid"], cfg.public_url)
+        self.codes = Codes(cfg, self.store, build_senders(cfg, self.channels), self._link_secret, self.pool)
         for d in self.store.list("due", "due"):
             self._due[(d["account"], d["id"])] = 0.0
 
     # ---------------------------------------------------------------- accounts
-    def signup(self, email: str, password: str, name: str, code: str = "", invite: str = "", device: str = "") -> tuple[str, str]:
-        """Returns (session token, recovery code). The recovery code is shown only now.
+    def signup(self, email: str, password: str, name: str, code: str = "", invite: str = "", device: str = "", phone: str = "", ticket: str = "") -> tuple[str, str, str]:
+        """Returns (session token, device token, recovery code). The recovery code is shown only now.
 
         With a setup code on the server, an account needs either a personal invitation, or the setup
-        code, which works once: for our own first account, the one that invites customers."""
-        if not self.cfg.signup_code:
-            return self._open_account(email, password, name, device, staff=False)
-        with self._locks["invite"]:
+        code, which works once: for our own first account, the one that invites customers.
+        Email and mobile are proved with a code before anything is stored."""
+        email, name, mobile = email.strip().lower(), name.strip(), clean_phone(phone)
+        found = None
+        if self.cfg.signup_code:
             if invite:
                 found = self._invite(invite)
                 if not found:
                     raise Problem("This invitation is used, cancelled or too old. Ask us for a new one.", 404)
-                if email.strip().lower() != found["email"]:
+                if email != found["email"]:
                     raise Problem("This invitation is for another email address.")
-                made = self._open_account(found["email"], password, name, device, staff=False)
+            else:
+                self._check_setup(code)
+        if not re.fullmatch(EMAIL, email):
+            raise Problem("Please enter a valid email address.")
+        if not name:
+            raise Problem("Please enter your name.")
+        if not mobile and (phone.strip() or self.codes.live()["phone"]):
+            raise Problem("Please enter a 10-digit mobile number, or one that starts with + and the country code.")
+        self._check_new_password(password)
+        if self.store.get("email", digest(email)):
+            raise Problem("There is already an account with this email. Sign in instead.")
+        proved = self.codes.require("signup", digest(f"{email} {mobile}"), ticket, {"email": email, "phone": mobile}, proved=False)
+        with self._locks["invite"]:
+            if invite and self.cfg.signup_code:
+                found = self._invite(invite)  # used at the same moment
+                if not found:
+                    raise Problem("This invitation is used, cancelled or too old. Ask us for a new one.", 404)
+            elif self.cfg.signup_code:
+                self._check_setup(code)
+            made = self._open_account(email, password, name, device, staff=bool(self.cfg.signup_code) and not found, phone=mobile, proved=proved)
+            if found:
                 found.update(status="used", used_at=time.time())
                 self.store.put("invite", found, 90 * 86400)
-                return made
-            self._check_setup(code)
-            made = self._open_account(email, password, name, device, staff=True)
-            return made
+        return made
 
     def _check_setup(self, code: str) -> None:
         if not self.needs_setup() or not hmac.compare_digest(code.strip().encode(), self.cfg.signup_code.encode()):
@@ -160,7 +180,7 @@ class Service:
         """One link for one customer: works once, for their email only, for a week. We keep only its hash."""
         self._staff(account_id)
         email = email.strip().lower()
-        if not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", email):
+        if not re.fullmatch(EMAIL, email):
             raise Problem("Please enter the customer's email address.")
         if self.store.get("email", digest(email)):
             raise Problem("This customer already has an account.")
@@ -206,13 +226,7 @@ class Service:
             self.store.put("invite", {**found, "status": "cancelled"}, 90 * 86400)
 
     # ---------------------------------------------------------------- signing in
-    def _open_account(self, email: str, password: str, name: str, device: str, staff: bool) -> tuple[str, str]:
-        email, name = email.strip().lower(), name.strip()
-        if not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", email):
-            raise Problem("Please enter a valid email address.")
-        if not name:
-            raise Problem("Please enter your name.")
-        self._check_new_password(password)
+    def _open_account(self, email: str, password: str, name: str, device: str, staff: bool, phone: str, proved: bool) -> tuple[str, str, str]:
         account_id, recovery = secrets.token_hex(8), self._recovery()
         try:
             self.store.create("email", {"id": digest(email), "account": account_id})
@@ -222,13 +236,14 @@ class Service:
             acct(account_id),
             {
                 "id": "account", "email": email, "name": name, "password": hash_password(password),
-                "recovery": digest(recovery.replace("-", "")), "plan": self.cfg.trial_plan, "trial": True,
+                "recovery": recovery_hash(recovery), "plan": self.cfg.trial_plan, "trial": True,
                 "created": time.time(), "failed": 0, "locked_until": 0, "staff": staff,
+                "phone": phone, **({f"{k}_ok": time.time() for k, on in self.codes.live().items() if on} if proved else {}),
             },
         )
         if staff:
             self.store.put("system", {"id": "staff", "account": account_id})
-        return self._new_session(account_id, device), recovery
+        return *self._new_session(account_id, device, proved), recovery
 
     @staticmethod
     def _recovery() -> str:
@@ -245,13 +260,46 @@ class Service:
         account = found and self.store.get(acct(found["account"]), "account")
         return (found["account"], account) if account else None
 
-    def _new_session(self, account_id: str, device: str = "") -> str:
-        sid, secret, now = secrets.token_hex(8), secrets.token_urlsafe(32), time.time()
-        self.store.put(acct(account_id), {"id": f"session-{sid}", "kind": "session", "ts": now, "seen": now, "device": device, "hash": digest(secret)}, SESSION_SECONDS)
-        return f"{account_id}.{sid}.{secret}"
+    def _new_session(self, account_id: str, device: str = "", proved: bool = False, trust: str = "") -> tuple[str, str]:
+        """(session token, device token). `proved`: the codes were right just now, so this device is known from here on."""
+        sid, secret, now, known = secrets.token_hex(8), secrets.token_urlsafe(32), time.time(), ""
+        if proved:
+            trust, key = secrets.token_hex(8), secrets.token_urlsafe(32)
+            self.store.put(acct(account_id), {"id": f"trust-{trust}", "kind": "trust", "ts": now, "hash": digest(key)}, TRUST_SECONDS)
+            known = f"{account_id}.{trust}.{key}"
+        self.store.put(
+            acct(account_id),
+            {"id": f"session-{sid}", "kind": "session", "ts": now, "seen": now, "device": device, "hash": digest(secret), "trust": trust, "proved": now if proved else 0},
+            SESSION_SECONDS,
+        )
+        return f"{account_id}.{sid}.{secret}", known
 
-    def login(self, email: str, password: str, code: str = "", device: str = "") -> str:
-        """Five wrong passwords or codes lock the account for 15 minutes."""
+    def _trusted(self, account_id: str, known: str) -> str:
+        """The id of this device's trust, if the codes were given on it before."""
+        m = re.fullmatch(r"([0-9a-f]{16})\.([0-9a-f]{16})\.([\w-]{20,80})", known or "", re.ASCII)
+        doc = m and m[1] == account_id and self.store.get(acct(account_id), f"trust-{m[2]}")
+        return m[2] if doc and hmac.compare_digest(doc["hash"], digest(m[3])) else ""
+
+    @staticmethod
+    def _addresses(account: dict) -> dict[str, str]:
+        """Where codes go. A mobile counts only once it is proved, or a mistyped one would shut the owner out."""
+        return {"email": account["email"], "phone": account.get("phone", "") if account.get("phone_ok") else ""}
+
+    def _tell(self, email: str, subject: str, text: str) -> None:
+        """A note about a security step, so that the owner notices one they did not take. Only with a real email sender."""
+        if self.channels["email"].live:
+            text += "\n\nThis was not you? Use Forgot password in the app at once: it signs out every device."
+            self.pool.submit(self._tell_now, Outgoing("email", "", email, f"{self.cfg.product_name}: {subject}", text))
+
+    def _tell_now(self, msg: Outgoing) -> None:
+        try:
+            self.channels["email"].send(msg)
+        except Exception as exc:
+            log.warning("A security note was not sent: %s", type(exc).__name__)
+
+    def login(self, email: str, password: str, code: str = "", device: str = "", known: str = "", ticket: str = "") -> tuple[str, str]:
+        """Returns (session token, device token). Five wrong passwords or codes lock the account for 15 minutes.
+        A device that is not known yet also needs the codes from email and mobile."""
         wrong = Problem("Wrong email or password. After 5 wrong tries the account is locked for 15 minutes.", 401)
         found = self._account_by_email(email)
         if not found:
@@ -268,7 +316,8 @@ class Service:
                         account.update(failed=0, locked_until=now + 900)
                     self.store.put(acct(account_id), account)
                 raise wrong
-            if account.get("totp"):
+            passed = ticket and self._pass_login(account_id, account, ticket)
+            if account.get("totp") and not passed:  # a passed ticket was only given after this step
                 code = re.sub(r"\s", "", code)
                 if not code:
                     raise Problem("Now type the 6-digit code from your authenticator app.", 401, need="code")
@@ -283,7 +332,89 @@ class Service:
             if account["failed"] or account.get("totp"):
                 account["failed"] = 0
                 self.store.put(acct(account_id), account)
-        return self._new_session(account_id, device)
+        trust = "" if passed else self._trusted(account_id, known)
+        if not passed and not trust:
+            self._pass_login(account_id, account, "", ask=True)  # sends the codes and raises, unless in test mode
+        if passed:
+            self._tell(account["email"], "new device signed in", f"Your account was opened on a new device: {device or 'unknown device'}.")
+        return self._new_session(account_id, device, bool(passed), trust)
+
+    def _pass_login(self, account_id: str, account: dict, ticket: str, ask: bool = False) -> bool:
+        if not ask:
+            return self.codes._take(ticket, "login", account_id)
+        return self.codes.require("login", account_id, "", self._addresses(account), recovery=account["recovery"])
+
+    # ---------------------------------------------------------------- codes by email and mobile
+    def fresh(self, account_id: str, sid: str) -> None:
+        """Before a security step: the codes from email and mobile, unless given on this device in the last minutes."""
+        session = self.store.get(acct(account_id), f"session-{sid}")
+        if not session:
+            raise NotFound
+        if time.time() - session.get("proved", 0) > FRESH_SECONDS:
+            account = self._account(account_id)
+            self.codes.require("session", f"{account_id}:{sid}", "", self._addresses(account), recovery=account["recovery"])
+
+    def verify(self, ticket: str, given: dict[str, str]) -> dict:
+        """Checks typed codes. A used recovery code is replaced, and the new one is in the answer."""
+        doc, rescued = self.codes.check(ticket, given)
+        account_id, _, sid = doc["subject"].partition(":")
+        if doc["purpose"] not in ("login", "session"):
+            return {}
+        with self._locks[account_id]:
+            account = self._account(account_id)
+            if "email" in doc["ok"]:
+                account["email_ok"] = account.get("email_ok") or time.time()
+            new = self._recovery() if rescued else ""
+            if new:
+                account["recovery"] = recovery_hash(new)
+            self.store.put(acct(account_id), account)
+            session = doc["purpose"] == "session" and self.store.get(acct(account_id), f"session-{sid}")
+            if session:
+                self.store.put(acct(account_id), {**session, "proved": time.time()}, SESSION_SECONDS)
+        if new:
+            self._tell(account["email"], "recovery code used", "Your recovery code was used in place of a code from your email or mobile. The app showed a new one.")
+        return {"recovery": new} if new else {}
+
+    def change_email(self, account_id: str, sid: str, email: str, password: str, ticket: str = "") -> None:
+        email = email.strip().lower()
+        account = self._account(account_id)
+        if not check_password(password, account["password"]):
+            raise Problem("Your password is not right.")
+        if not re.fullmatch(EMAIL, email):
+            raise Problem("Please enter a valid email address.")
+        if email == account["email"] and (account.get("email_ok") or not self.codes.live()["email"]):
+            raise Problem("This is your email address already.")
+        taken = self.store.get("email", digest(email))
+        if taken and taken["account"] != account_id:
+            raise Problem("There is already an account with this email.")
+        self.fresh(account_id, sid)
+        proved = self.codes.require("email", f"{account_id}:{email}", ticket, {"email": email})
+        with self._locks[account_id]:
+            account = self._account(account_id)
+            old = account["email"]
+            if email != old:
+                try:
+                    self.store.create("email", {"id": digest(email), "account": account_id})
+                except Exists:
+                    raise Problem("There is already an account with this email.") from None
+            account.update(email=email, email_ok=time.time() if proved else 0)
+            self.store.put(acct(account_id), account)
+            if email != old:
+                self.store.delete("email", digest(old))
+        if email != old:
+            self._tell(old, "email address changed", f"Your account now uses {email}.")
+
+    def change_phone(self, account_id: str, sid: str, phone: str, ticket: str = "") -> None:
+        phone = clean_phone(phone)
+        if not phone:
+            raise Problem("Please enter a 10-digit mobile number, or one that starts with + and the country code.")
+        self.fresh(account_id, sid)
+        proved = self.codes.require("phone", f"{account_id}:{phone}", ticket, {"phone": phone})
+        with self._locks[account_id]:
+            account = self._account(account_id)
+            account.update(phone=phone, phone_ok=time.time() if proved else 0)
+            self.store.put(acct(account_id), account)
+        self._tell(account["email"], "mobile number changed", f"Codes now go to the mobile that ends in {phone[-4:]}.")
 
     # ---------------------------------------------------------------- second sign-in step
     def totp_start(self, account_id: str) -> dict:
@@ -323,6 +454,9 @@ class Service:
     def end_session(self, account_id: str, which: str) -> None:
         if not re.fullmatch(r"[0-9a-f]{16}", which) or not self.store.get(acct(account_id), f"session-{which}"):
             raise NotFound
+        trust = (self.store.get(acct(account_id), f"session-{which}") or {}).get("trust")
+        if trust:  # signing in there again then needs the codes
+            self.store.delete(acct(account_id), f"trust-{trust}")
         self.logout(account_id, which)
 
     def session(self, token: str) -> tuple[str, str] | None:
@@ -343,6 +477,10 @@ class Service:
                 self.store.delete(acct(account_id), p["id"])
 
     def _end_sessions(self, account_id: str, keep: str = "") -> None:
+        mine = (self.store.get(acct(account_id), f"session-{keep}") or {}).get("trust") if keep else ""
+        for t in self.store.list(acct(account_id), "trust"):
+            if t["id"] != f"trust-{mine}":
+                self.store.delete(acct(account_id), t["id"])
         for s in self.store.list(acct(account_id), "session"):
             if s["id"] != f"session-{keep}":
                 self.store.delete(acct(account_id), s["id"])
@@ -350,22 +488,25 @@ class Service:
             if p.get("session") != keep:
                 self.store.delete(acct(account_id), p["id"])
 
-    def reset(self, email: str, recovery: str, password: str, device: str = "") -> tuple[str, str]:
-        """A new password with the recovery code, which is then replaced. Returns (session, new code).
-        It also switches the second step off: this is the way back in when the authenticator is lost."""
+    def reset(self, email: str, recovery: str, password: str, device: str = "", ticket: str = "") -> tuple[str, str, str]:
+        """A new password. Needs two of: email code, mobile code, recovery code. In test mode the recovery code alone.
+        Returns (session token, device token, new recovery code). It also switches the authenticator step off:
+        this is the way back in when that app is lost."""
         self._check_new_password(password)
         found = self._account_by_email(email)
-        given = digest(re.sub(r"[\s-]", "", recovery).upper())
-        if not found or not hmac.compare_digest(found[1]["recovery"], given):
+        to = self._addresses(found[1]) if found else {"email": email.strip().lower(), "phone": ""}
+        proved = self.codes.require("reset", digest(email.strip().lower()), ticket, to, recovery=found[1]["recovery"] if found else "", proved=False, two_of=True, real=bool(found))
+        if not found or (not proved and not hmac.compare_digest(found[1]["recovery"], recovery_hash(recovery))):
             raise Problem("The email or the recovery code is not right.", 401)
         account_id = found[0]
         with self._locks[account_id]:
             account, code = self._account(account_id), self._recovery()
-            account.update(password=hash_password(password), recovery=digest(code.replace("-", "")), failed=0, locked_until=0)
+            account.update(password=hash_password(password), recovery=recovery_hash(code), failed=0, locked_until=0)
             account.pop("totp", None)
             self.store.put(acct(account_id), account)
             self._end_sessions(account_id)
-        return self._new_session(account_id, device), code
+        self._tell(account["email"], "new password set", "A new password was set with Forgot password. All devices were signed out.")
+        return *self._new_session(account_id, device, proved), code
 
     def change_password(self, account_id: str, sid: str, old: str, new: str) -> None:
         self._check_new_password(new)
@@ -376,6 +517,7 @@ class Service:
             account["password"] = hash_password(new)
             self.store.put(acct(account_id), account)
             self._end_sessions(account_id, keep=sid)
+        self._tell(account["email"], "password changed", "Your password was changed and your other devices were signed out.")
 
     def rename(self, account_id: str, name: str) -> None:
         if not name.strip():
@@ -516,17 +658,15 @@ class Service:
 
     # ---------------------------------------------------------------- contacts
     def save_contact(self, account_id: str, site_id: str, contact_id: str | None, data: dict) -> str:
-        name, phone, email = data["name"].strip(), re.sub(r"[\s()-]", "", data["phone"]), data["email"].strip()
+        name, phone, email = data["name"].strip(), clean_phone(data["phone"]), data["email"].strip()
         channels = [c for c in CHANNELS if c in data["channels"]]
         if not name:
             raise Problem("Please enter a name.")
         if not channels:
             raise Problem("Choose at least one way to reach them.")
-        if re.fullmatch(r"[6-9]\d{9}", phone, re.ASCII):
-            phone = "+91" + phone
-        if set(channels) - {"email"} and not re.fullmatch(r"\+[1-9]\d{7,14}", phone, re.ASCII):
+        if set(channels) - {"email"} and not phone:
             raise Problem("Please enter a 10-digit mobile number, or one that starts with + and the country code.")
-        if "email" in channels and not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", email):
+        if "email" in channels and not re.fullmatch(EMAIL, email):
             raise Problem("Please enter a valid email address.")
         with self._locks[account_id]:
             site = self._site(account_id, site_id)
@@ -1104,7 +1244,8 @@ class Service:
             )
         return {
             "now": now,
-            "account": {"name": account["name"], "email": account["email"], "plan": account["plan"], "trial": account["trial"], "two_step": bool(account.get("totp")), "staff": bool(account.get("staff"))},
+            "account": {"name": account["name"], "email": account["email"], "plan": account["plan"], "trial": account["trial"], "two_step": bool(account.get("totp")), "staff": bool(account.get("staff")),
+                        "phone": account.get("phone", ""), "email_ok": bool(account.get("email_ok")), "phone_ok": bool(account.get("phone_ok"))},
             "needs_setup": self.needs_setup(),
             "usage": {"alerts": self._usage(account_id)["alerts"], "cameras": self._active_cameras(self._sites(account_id))},
             "sites": sites,

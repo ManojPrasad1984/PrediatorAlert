@@ -11,7 +11,7 @@ const msg = (name, channel, status = 'test', round = 1, step = 1) => ({ name, ch
 const alert = (n, ago, more) => ({ id: 'alert-' + String(n).padStart(24, '0'), kind: 'alert', type: 'detection', ts: T0 - ago, received: T0 - ago, site, site_name: 'Teak Grove Resort', timezone: tz, camera: '', species: '', text: '', confidence: .8, photos: 0, repeats: 0, test: false, late: false, status: 'confirmed', messages: [], push: 2, closed_by: 'Asha', closed_at: T0 - ago + 40, ...more })
 const all = (a, b) => ['call', 'whatsapp', 'sms'].flatMap(c => [msg(a, c), ...(b ? [msg(b, c, 'cancelled', 1, 2)] : [])])
 const S = {
-  account: { name: 'Asha Demo', email: 'asha@example.com', plan: 'intermediate', trial: true, two_step: false, staff: false }, needs_setup: false, usage: { alerts: 12, cameras: 3 }, push_devices: 2,
+  account: { name: 'Asha Demo', email: 'asha@example.com', plan: 'intermediate', trial: true, two_step: false, staff: false, phone: '+91 55500 10001', phone_ok: true, email_ok: true }, needs_setup: false, usage: { alerts: 12, cameras: 3 }, push_devices: 2,
   sites: [{ id: site, name: 'Teak Grove Resort', timezone: tz, paused_until: 0,
     contacts: [{ id: 'a', name: 'Asha', phone: '+91 55500 10001', email: '', step: 1, channels: ['call', 'whatsapp', 'sms'] }, { id: 'b', name: 'Night guard', phone: '+91 55500 10002', email: '', step: 1, channels: ['call'] }, { id: 'c', name: 'Manager', phone: '+91 55500 10003', email: '', step: 2, channels: ['call', 'whatsapp'] }],
     devices: [{ id: 'd', name: 'Reception phone', version: '0.1', last_seen: T0 - 540, battery: 96, charging: true, temp_c: 34, online: true }],
@@ -31,8 +31,15 @@ let next = 100, sessions = [{ id: 'a', device: 'Chrome on Android', since: T0 - 
 const need = (ok, text) => { if (!ok) throw Object.assign(new Error(text), { status: 422 }) }
 const active = () => S.sites.flatMap(s => s.cameras).filter(c => c.active).length
 const limit = () => plans.find(p => p.id === S.account.plan)
+let proved = 0
+const SECURE = /^(DELETE \/sites\/\w+(\/devices\/\w+)?|POST \/(sites\/\w+\/link-code|password|email|phone|two-step\/(start|off)|delete-account))$/
+const ask = () => { throw Object.assign(new Error('Please type the codes we sent you.'), { status: 403, need: 'verify', ticket: 'demo', to: { email: 'a•••@example.com', phone: '•••• 0001' }, failed: {}, recovery: true, two_of: false, sample: 'Demo: nothing was sent. Type any 6 digits in both.' }) }
 const routes = [
-  ['GET', /^\/config$/, () => ({ product: 'WatchDog', plans, invite: false, setup: false, pauses: [30, 120, 480], payments: 'test', live: { call: false, whatsapp: false, sms: false, email: false }, push_key: '', app_first: 60, confirm: 90, retention: 30, site_app_url: '' })],
+  ['POST', /^\/verify$/, b => { const n = [b.email, b.phone].filter(x => /^\d{6}$/.test(x)).length; need(n === 2 || n === 1 && b.recovery, 'Type 6 digits for every code.'); proved = now(); return b.recovery ? { recovery: 'DEMO-CODE-ONLY-HERE' } : {} }],
+  ['POST', /^\/verify\/again$/, () => ({ failed: {} })],
+  ['POST', /^\/email$/, b => { S.account.email = b.email }],
+  ['POST', /^\/phone$/, b => { S.account.phone = b.phone }],
+  ['GET', /^\/config$/, () => ({ product: 'WatchDog', plans, invite: false, setup: false, pauses: [30, 120, 480], payments: 'test', live: { call: false, whatsapp: false, sms: false, email: false }, push_key: '', app_first: 60, confirm: 90, retention: 30, site_app_url: '', codes: { email: true, phone: true } })],
   ['GET', /^\/state$/, () => ({ ...S, now: now(), usage: { ...S.usage, cameras: active() } })],
   ['GET', /^\/alerts\?/, () => ({ alerts: [] })],
   ['GET', /^\/alerts\/(.+)$/, (_, id) => S.alerts.find(a => a.id === id)],
@@ -67,6 +74,7 @@ window.DEMO = {
   photo: () => img.tiger, still: (s, c) => img[PICS[c.id]] || img.fence,
   async call(method, path, body) {
     await new Promise(r => setTimeout(r, 120))
+    if (SECURE.test(`${method} ${path}`) && now() - proved > 600) ask()
     for (const [m, re, run] of routes) {
       const hit = m === method && re.exec(path)
       if (!hit) continue

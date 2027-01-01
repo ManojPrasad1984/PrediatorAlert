@@ -707,6 +707,49 @@ def test_plan_limits_active_cameras(owner):
     assert owner.post("/api/plan", json={"plan": "free"}).status_code == 404
 
 
+def test_urgent_zone_alert_calls_again(owner, svc):
+    contact(owner)
+    contact(owner, "Meena", 2)
+    code = owner.post(f"/api/sites/{owner.site}/link-code").json()["code"]
+    phone = TestClient(owner.app)
+    phone.headers["Authorization"] = "Bearer " + phone.post("/v1/link", json={"code": code, "api": 2}).json()["key"]
+    d = state(owner)["sites"][0]["devices"][0]["id"]
+    owner.post(f"/api/sites/{owner.site}/devices/{d}/cameras", json={"recorder": ""})
+    at = f"/api/sites/{owner.site}/cameras/{state(owner)['sites'][0]['cameras'][0]['id']}"
+    owner.patch(at, json={"zones": [{"id": "z1", "name": "the diesel tank", "watch": "stay", "points": [], "start": 0, "end": 0}]})
+
+    def seen(text, **more):
+        return detect(phone, camera="own-0", species="person", zone="z1", watch="stay", text=text, **more)
+
+    first = seen("Someone is there")["id"]
+    now = time.time()
+    svc.tick(now)
+    svc.tick(now + 95)  # the second person's turn has come
+    assert owner.get(f"/api/alerts/{first}").json()["step"] == 2
+    assert not seen("2 people are there", urgent=True)["new"]
+    a = owner.get(f"/api/alerts/{first}").json()
+    assert a["text"] == "2 people are there" and a["step"] == 1 and a["lead"] == a["photos"] - 1 == 1
+    fresh = [m for m in a["messages"] if m["round"] == 1]
+    assert fresh and {m["step"] for m in fresh} == {1} and all(m["status"] == "queued" for m in fresh)
+    svc.tick()
+    assert "URGENT ALERT: 2 people" in svc.channels["sms"].sent[-1].text
+    count = len(owner.get(f"/api/alerts/{first}").json()["messages"])
+    seen("Someone is there")  # not urgent: joins, and the urgent words stay
+    seen("3 people are there", urgent=True)  # a phone that repeats itself does not ring without end
+    a = owner.get(f"/api/alerts/{first}").json()
+    assert a["text"] == "2 people are there" and len(a["messages"]) == count and a["repeats"] == 3
+    svc.answer(owner.cookies["watchdog"].split(".")[0], first, "confirmed", "Ravi")
+    assert not seen("3 people are there", urgent=True)["new"]  # they just saw the urgent one
+    account = f"a:{owner.cookies['watchdog'].split('.')[0]}"
+    a = svc.store.get(account, first)
+    a.pop("urgent_at")
+    svc.store.put(account, a)
+    second = seen("3 people are there", urgent=True)  # they only saw the quiet one
+    assert second["new"] and owner.get(f"/api/alerts/{second['id']}").json()["messages"]
+    assert owner.get(f"/api/alerts/{first}").json()["status"] == "confirmed"
+    assert owner.get("/api/alarm").json()["alert"]["id"] == second["id"]
+
+
 def test_alert_calls_one_after_the_other_and_stops_when_answered(owner, svc):
     contact(owner, "Ravi", 1)
     contact(owner, "Meena", 2, ("whatsapp",))

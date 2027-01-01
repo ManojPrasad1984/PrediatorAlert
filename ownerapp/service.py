@@ -999,13 +999,23 @@ class Service(SitePhones, TelegramBot, Payments, Business, Desk, Logs):
                 return answer
             where = cam["label"] if cam else r["camera"]
             late = age > self.cfg.late_seconds
-            if not test and (parent := self._same_sighting(account_id, site_id, cid, r["species"], ts, late, r.get("zone", ""))):
+            urgent = bool(r.get("urgent") and r.get("zone"))
+            parent = None if test else self._same_sighting(account_id, site_id, cid, r["species"], ts, late, r.get("zone", ""))
+            louder = bool(parent and urgent and not late and ts >= site["paused_until"] and now - parent.get("urgent_at", 0) > self.cfg.group_seconds)
+            if louder and parent["status"] == "confirmed":
+                parent = None  # somebody saw the first one, not this: a new alert, and their answer stays as it is
+            if parent:
                 room = MAX_PHOTOS - parent["photos"]
                 for i, p in enumerate(photos[: min(1, room)]):
                     self._put_photo(account_id, f"{parent['id']}-{parent['photos'] + i}", p, self.cfg.retention_days * 86400)
+                    if louder:
+                        parent["lead"] = parent["photos"]  # the photo that goes with the new text
                     parent["photos"] += 1
                 parent["repeats"] += 1
                 parent["last_ts"] = max(parent.get("last_ts", 0), ts)
+                if louder:
+                    parent.update(urgent_at=now, seen_at=ts, text=r.get("text", "")[:200] or parent["text"])
+                    self._call_again(account_id, parent, site, now)
                 self._save_alert(account_id, parent)
                 self._seen(account_id, alert_id)
                 return answer
@@ -1015,6 +1025,7 @@ class Service(SitePhones, TelegramBot, Payments, Business, Desk, Logs):
             self._new_alert(
                 account_id, site_id, site, alert_id, ts, status, now, camera=where, camera_id=cid, species=r["species"], zone=r.get("zone", ""), watch=r.get("watch", ""), text=r.get("text", "")[:200] if r.get("zone") else "", rule=r.get("rule", ""),
                 confidence=r.get("confidence"), photos=min(3, len(photos)), test=test, late=late,
+                **({"urgent_at": now} if urgent else {}),
             )
         return {**answer, "new": True}
 
@@ -1063,6 +1074,20 @@ class Service(SitePhones, TelegramBot, Payments, Business, Desk, Logs):
             self._due[(account_id, alert_id)] = 0.0
         self._save_alert(account_id, a)
         return a
+
+    def _call_again(self, account_id: str, a: dict, site: dict, now: float) -> None:
+        """It became urgent while nobody had answered: everybody is told again, from the first person on."""
+        if self._account(account_id).get("suspended"):
+            return
+        for m in a["messages"]:
+            m["round"] = 0  # before it was urgent
+            if m["status"] == "queued":
+                m["status"] = "cancelled"
+        a.update(step=0, round=1, push=self._push(account_id))
+        if not self._next_step(account_id, a, site, now):
+            a["next_at"] = now + 900
+        self.store.put("due", {"id": a["id"], "kind": "due", "ts": now, "account": account_id})
+        self._due[(account_id, a["id"])] = 0.0
 
     def _save_alert(self, account_id: str, a: dict) -> None:
         self.store.put(acct(account_id), a, self.cfg.retention_days * 86400)
@@ -1169,7 +1194,7 @@ class Service(SitePhones, TelegramBot, Payments, Business, Desk, Logs):
                 m["at"] = now
             due = [m for m in due if m["status"] == "sending"]
             self._save_alert(account_id, a)
-            photo = self.alert_photo(account_id, alert_id, 0) if due and a["photos"] and any(m["channel"] in ("email", "telegram") for m in due) else None
+            photo = self.alert_photo(account_id, alert_id, a.get("lead", 0)) if due and a["photos"] and any(m["channel"] in ("email", "telegram") for m in due) else None
             waiting = [m["at"] + (STUCK_SECONDS if m["status"] == "sending" else 0) for m in a["messages"] if m["status"] in ("queued", "sending")]
             if a["status"] == "open" and a["next_at"] is not None:
                 waiting.append(a["next_at"])
@@ -1186,7 +1211,7 @@ class Service(SitePhones, TelegramBot, Payments, Business, Desk, Logs):
             if m["channel"] in PAID and channel.live and self.billing(self._account(account_id))["state"] == "over":
                 raise Unreachable("Not sent: the plan is not paid")
             subject, text = self.message_text(account_id, a, site, person["id"])
-            when = datetime.fromtimestamp(a["ts"], ZoneInfo(site["timezone"])).strftime("%d %b, %I:%M %p")
+            when = datetime.fromtimestamp(a.get("seen_at", a["ts"]), ZoneInfo(site["timezone"])).strftime("%d %b, %I:%M %p")
             health = a["type"] == "health"
             facts = {"place": site["name"] if health else f"{site['name']}, {a['camera']}", "time": when, "text": a["text"], "what": ("Test: " if a["test"] else "") + headline(a), "link": text.rsplit("\n", 1)[-1]}
             buttons = self.alert_buttons(account_id, a, person["id"]) if a["status"] == "open" else []
@@ -1217,11 +1242,11 @@ class Service(SitePhones, TelegramBot, Payments, Business, Desk, Logs):
 
     def message_text(self, account_id: str, a: dict, site: dict, contact_id: str) -> tuple[str, str]:
         product = self.cfg.product_name
-        when = datetime.fromtimestamp(a["ts"], ZoneInfo(site["timezone"])).strftime("%d %b, %I:%M %p")
+        when = datetime.fromtimestamp(a.get("seen_at", a["ts"]), ZoneInfo(site["timezone"])).strftime("%d %b, %I:%M %p")
         if a["type"] == "health":
             return f"{product}: message from {site['name']}", f"{product}: {site['name']}, {when}\n{a['text']}"
         what = headline(a) if a.get("zone") else f"{label(a['species'])} detected"
-        head = "TEST, no danger" if a["test"] else "DELAYED ALERT" if a["late"] else "ALERT"
+        head = "TEST, no danger" if a["test"] else "DELAYED ALERT" if a["late"] else "URGENT ALERT" if a.get("urgent_at") else "ALERT"
         lines = [f"{product} {head}: {what}", f"{site['name']}, {a['camera']}", when]
         lines += ["See the photo and answer:", f"{self.cfg.public_url}/a/{self.link_token(account_id, a['id'], contact_id)}"]
         return f"{product} {head}: {what} at {site['name']}", "\n".join(lines)
@@ -1313,8 +1338,11 @@ class Service(SitePhones, TelegramBot, Payments, Business, Desk, Logs):
 
     def alarm(self, account_id: str) -> dict | None:
         """For the phone that was just rung: the newest thing it should show."""
-        recent = [a for a in self.alerts(account_id, limit=5) if time.time() - a["received"] < 900 and a["status"] in ("open", "info", "unanswered")]
-        return recent[0] if recent else None
+        def rang(a: dict) -> float:
+            return max(a["received"], a.get("urgent_at", 0))
+
+        recent = [a for a in self.alerts(account_id, limit=20) if time.time() - rang(a) < 900 and a["status"] in ("open", "info", "unanswered")]
+        return max(recent, key=rang) if recent else None
 
     def state(self, account_id: str) -> dict:
         account, now = self._account(account_id), time.time()

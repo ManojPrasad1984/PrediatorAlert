@@ -595,15 +595,17 @@ function siren() {
 const quiet = () => { try { osc?.stop() } catch {} osc = null }
 const stopAlarm = () => { quiet(); navigator.vibrate?.(0); if ($('#alarm').open) $('#alarm').close() }
 
+const rang = a => a.id + (a.urgent_at || '')  // an alert that became urgent rings again
+
 /** A new open alert while the app is on screen fills the screen and rings. */
 function ring() {
   const open = S.alerts.filter(a => a.status === 'open' && a.type === 'detection')
   if ($('#alarm').open && !open.some(a => a.id === $('#alarm').dataset.id)) stopAlarm()
-  const a = open.find(x => !seenAlarms.has(x.id) && S.now - x.received < 600)
-  open.forEach(x => seenAlarms.add(x.id))
+  const a = open.find(x => !seenAlarms.has(rang(x)) && S.now - (x.urgent_at || x.received) < 600)
+  open.forEach(x => seenAlarms.add(rang(x)))
   if (!a) return
   const d = $('#alarm'); d.dataset.id = a.id
-  d.innerHTML = h`<div class="ring">${a.photos ? h`<img src="${api.photo(a, 0)}" alt="${title(a)} on ${a.camera}">` : ''}<div><h1 id="alarm-title">${titleAt(a)}</h1><p style="margin-top:8px">${where(a)}, ${clock(a.ts, a.timezone)}</p></div>
+  d.innerHTML = h`<div class="ring">${a.photos ? h`<img src="${api.photo(a, a.lead || 0)}" alt="${title(a)} on ${a.camera}">` : ''}<div><h1 id="alarm-title">${titleAt(a)}</h1><p style="margin-top:8px">${where(a)}, ${clock(a.seen_at || a.ts, a.timezone)}</p></div>
     <button class="btn" data-do="answer" data-id="${a.id}" data-as="confirmed">I will handle this</button><button class="btn quiet" data-do="answer" data-id="${a.id}" data-as="false">False alarm</button><button class="link" data-do="stop-alarm">Only stop the sound</button></div>`
   if (!d.open) d.showModal()
   siren(); navigator.vibrate?.([600, 200, 600, 200, 600, 200, 1200])

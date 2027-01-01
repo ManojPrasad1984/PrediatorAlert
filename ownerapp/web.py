@@ -330,6 +330,7 @@ class Report(BaseModel):
     sent_at: float = Field(allow_inf_nan=False)
     camera: Short = ""
     camera_id: Annotated[str, Field(max_length=40)] = ""
+    urgent: bool = False  # only with a zone
     zone: Annotated[str, Field(max_length=20, pattern=r"^[A-Za-z0-9_-]*$")] = ""
     watch: Annotated[str, Field(max_length=20, pattern=r"^[a-z_-]*$")] = ""
     species: Annotated[str, Field(max_length=40, pattern=r"^[\w -]*$")] = ""

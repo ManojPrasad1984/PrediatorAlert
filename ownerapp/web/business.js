@@ -51,10 +51,21 @@ function forecast(r) {
       <div><div><h3>Free Azure server</h3><p class="small soft">${a.days_measured < 1 ? 'Measured from the first day it runs on Azure.' : `On the way to ${Math.round(a.hours)} of ${a.free_hours} free hours and ${a.requests.toLocaleString('en-IN')} of ${a.free_requests.toLocaleString('en-IN')} free calls this month, from ${n1(a.days_measured, 'day')} measured.${a.phones_free ? ` The free calls last for about ${a.phones_free} site phones.` : ''}`}</p></div>${a.days_measured < 1 ? '' : h`<span class="badge ${used > .8 ? 'fire' : 'good'}">${used > 1 ? 'Will cost money' : used > .8 ? 'Nearly used up' : 'Free'}</span>`}</div></div></section>`
 }
 
+/** Done once by the admin. After that a customer needs nobody: account, site app, alerts. */
+function before() {
+  const r = t.S().ready, todo = [
+    [r.email, 'Connect your email', 'Sends the code with which a new customer opens an account. Free with Gmail.', 'email'],
+    [r.site_app, 'Give the download link of the site app', 'Only signed-in customers see it.', 'business'],
+    [r.telegram, 'Connect Telegram', 'The free way to alert people who do not have this app.', 'telegram'],
+    [r.open, 'Let anyone open an account', 'Now only people with your personal invitation can.', 'business'],
+  ], left = todo.filter(x => !x[0]).length
+  return left ? h`<section style="margin:0 0 26px"><h2>Before customers can start on their own</h2><p class="soft">${n1(left, 'thing')} left. You do each only once, for all customers.</p><ol class="steps">${todo.map(([ok, title, why, group], i) => h`<li class="${ok ? 'done' : 'next'}"><span class="tick">${ok ? '✓' : i + 1}</span><div><h3>${title}</h3>${ok ? '' : h`<p class="small soft">${why}</p>`}</div>${ok ? '' : h`<div class="row">${btn('biz-group', 'Do it', group, '')}</div>`}</li>`)}</ol></section>` : ''
+}
+
 const PAGES = {
   overview(r) {
     const n = r.now, s = r.sum
-    return h`<div class="factgrid">${fact('Customers', n.customers, 0, `${n.trial} in the trial`)}${fact(r.paying ? 'Income a month' : 'Income a month, if charged', rupees(n.income), 0, `${n.paying} on a plan`)}${fact('Site phones', n.phones, n.silent, n.silent ? `${n.silent} silent now` : 'all reporting')}${fact('Active cameras', n.cameras, 0, `at ${n1(n.sites, 'site')}`)}</div>
+    return h`${before()}<div class="factgrid">${fact('Customers', n.customers, 0, `${n.trial} in the trial`)}${fact(r.paying ? 'Income a month' : 'Income a month, if charged', rupees(n.income), 0, `${n.paying} on a plan`)}${fact('Site phones', n.phones, n.silent, n.silent ? `${n.silent} silent now` : 'all reporting')}${fact('Active cameras', n.cameras, 0, `at ${n1(n.sites, 'site')}`)}</div>
       <section>${chips('Time', 'biz-days', days, [[7, '7 days'], [30, '30 days'], [90, '90 days']])}
       <div class="factgrid" style="margin:14px 0 22px">${fact('Alerts', s.alerts)}${fact('Answered as real', s.confirmed)}${fact('False alarms', s.false, 0, s.confirmed + s.false ? `${Math.round(s.false / (s.confirmed + s.false) * 100)}% of the answers` : 'none answered yet')}${fact('Nobody answered', s.unanswered, s.unanswered)}${fact('Hours without watch', s.down_hours, s.down_hours, 'site phones silent')}${fact('Messages not sent', s.failed, s.failed)}${r.paying ? fact('Paid to you', rupees(s.income)) : ''}</div>
       ${chips('Show in the chart', 'biz-metric', metric, Object.entries(METRICS).filter(([k]) => k !== 'income' || r.paying).map(([k, [name]]) => [k, name]))}${chart(r)}</section>
@@ -208,7 +219,7 @@ Object.assign(ACTIONS, {
       }
       if (!Object.keys(out).length) throw new Error('Nothing was changed.')
       return save(out)
-    }, { then: () => { t.config(); draw(); toast(g.tests.length ? 'Saved. Now press Test.' : 'Saved.') } })
+    }, { then: () => { t.config(); t.refresh(); draw(); toast(g.tests.length ? 'Saved. Now press Test.' : 'Saved.') } })
   },
   'biz-add-plan': () => { $('#plan-list').insertAdjacentHTML('beforeend', planFields({})); $('#plan-list fieldset:last-child input').focus() },
   'biz-test': async d => { toast('Testing…'); toast((await post('/business/test', { what: d.id })).said) },

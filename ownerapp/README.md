@@ -39,10 +39,15 @@ python -m ownerapp            # http://localhost:8080, data in data/ownerapp.db
   minutes with the ten-minute clock (`WATCHDOG_REPORT_SECONDS`).
 * **Changes arrive** within seconds when the phone's wake-up line is open (ntfy.sh, free, no content, no guarantee;
   `WATCHDOG_WAKE_BASE=off` switches it off), otherwise at the next report.
-* **Before real calls are switched on,** check that a contact's number belongs to someone who agreed to be called. Until
-  then keep `WATCHDOG_SIGNUP_CODE` set, or a stranger could open an account and make the server call anybody.
-* **Accounts:** the admin invites customers: one link each, single use,
-  for one email, seven days. Sign-in can also need an authenticator code.
+* **Nobody is alerted without their yes.** Before the first email, call, SMS or WhatsApp to a person, we send them a code that
+  the owner types. The owner's own confirmed addresses are exempt, and Telegram, where the person presses Start. A way that is
+  connected later stays silent for a person until then, and the owner sees Confirm next to the name. Before SMS or WhatsApp
+  go live: the approved code template must not say "never give this code to anyone" for this use.
+* **Accounts:** anyone opens one with a code to their email, as soon as email is connected (admin's Settings, Your business:
+  New customers; at most `WATCHDOG_SIGNUPS_PER_DAY`). An address that has an account already gets a note by email and the person
+  who asks learns nothing. The admin can also invite: one link each, single use, for one email, seven days.
+* **The site app** is given to signed-in owners only: a page that works for a day, for the site phone, leads to the download
+  link from the admin's Settings. Whoever has the link behind it can pass it on, and the app contains the detection models.
 * **Codes by email and mobile** (`codes.py`) are asked for opening an account, a new device, a forgotten password, changing
   password, email, mobile or authenticator, linking, replacing or unlinking a site phone, and deleting a site or the account.
   Not for daily use and not for answering alerts. Codes given once count for ten minutes on that device. A recovery code can

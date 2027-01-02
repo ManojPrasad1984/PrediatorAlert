@@ -134,6 +134,8 @@ class Typed(Ticket):
     email: Annotated[str, Field(max_length=12)] = ""
     phone: Annotated[str, Field(max_length=12)] = ""
     app: Annotated[str, Field(max_length=12)] = ""
+    their_email: Annotated[str, Field(max_length=12)] = ""
+    their_phone: Annotated[str, Field(max_length=12)] = ""
     recovery: Annotated[str, Field(max_length=40)] = ""
 
 
@@ -545,7 +547,7 @@ def create_app(cfg: Settings | None = None, service: Service | None = None, work
     def config() -> dict:
         return {
             "product": cfg.product_name, "plans": [{**p, **svc.price(p)} for p in cfg.plans if not p.get("hidden")], "business": {"name": cfg.business_name, "gstin": cfg.gstin, "gst": cfg.gst_percent},
-            "telegram": svc.bot_name(), "codes_by": cfg.phone_codes if svc.codes.live()["phone"] else "", "invite": bool(cfg.signup_code), "admin_setup": svc.needs_setup(), "pauses": PAUSES, "payments": "razorpay" if svc.paying() else "test", "site_app_url": cfg.site_app_url,
+            "telegram": svc.bot_name(), "codes_by": cfg.phone_codes if svc.codes.live()["phone"] else "", "invite": not svc.open_now(), "admin_setup": svc.needs_setup(), "pauses": PAUSES, "payments": "razorpay" if svc.paying() else "test",
             "live": {name: ch.live for name, ch in svc.channels.items()}, "codes": svc.codes.live(), "push_key": svc.pusher.public,
             "app_first": cfg.app_first_seconds, "confirm": cfg.confirm_seconds, "retention": cfg.retention_days,
         }
@@ -576,7 +578,7 @@ def create_app(cfg: Settings | None = None, service: Service | None = None, work
     def verify(request: Request, b: Typed) -> dict:
         """The ticket is the key here: only who was asked for the codes has it."""
         limit.check("verify", who(request), 40, 600)
-        return {"ok": True, **svc.verify(b.ticket, {"email": b.email, "phone": b.phone, "app": b.app, "recovery": b.recovery})}
+        return {"ok": True, **svc.verify(b.ticket, {"email": b.email, "phone": b.phone, "app": b.app, "their_email": b.their_email, "their_phone": b.their_phone, "recovery": b.recovery})}
 
     @app.post("/api/verify/again")
     def verify_again(request: Request, b: Ticket) -> dict:
@@ -615,6 +617,17 @@ def create_app(cfg: Settings | None = None, service: Service | None = None, work
     def password(u: Fresh, b: Password) -> dict:
         svc.change_password(*u, b.old, b.new)
         return {"ok": True}
+
+    @app.post("/api/recovery")
+    def new_recovery(u: Fresh) -> dict:
+        return {"recovery": svc.new_recovery(u[0])}
+
+    @app.post("/api/site-app")
+    def site_app(u: User) -> dict:
+        """A link for the phone that stays at the site."""
+        limit.check("site-app", u[0], 30, 3600)
+        url = svc.app_link(u[0])
+        return {"url": url, "qr": segno.make(url, error="m").svg_data_uri(scale=6, border=2, dark="#10231c", light="#fff")}
 
     @app.post("/api/delete-account")
     def delete_me(request: Request, u: Fresh, b: DeleteMe) -> JSONResponse:
@@ -873,12 +886,12 @@ def create_app(cfg: Settings | None = None, service: Service | None = None, work
         return jpeg(svc.still(u[0], site, camera))
 
     @app.post("/api/sites/{site}/contacts")
-    def add_contact(u: User, site: str, b: Contact) -> dict:
-        return {"id": svc.save_contact(u[0], site, None, b.model_dump())}
+    def add_contact(u: User, site: str, b: Contact, ticket: Proof = "") -> dict:
+        return {"id": svc.save_contact(u[0], site, None, b.model_dump(), ticket)}
 
     @app.put("/api/sites/{site}/contacts/{contact}")
-    def edit_contact(u: User, site: str, contact: str, b: Contact) -> dict:
-        return {"id": svc.save_contact(u[0], site, contact, b.model_dump())}
+    def edit_contact(u: User, site: str, contact: str, b: Contact, ticket: Proof = "") -> dict:
+        return {"id": svc.save_contact(u[0], site, contact, b.model_dump(), ticket)}
 
     @app.delete("/api/sites/{site}/contacts/{contact}")
     def remove_contact(u: User, site: str, contact: str) -> dict:
@@ -987,6 +1000,26 @@ def create_app(cfg: Settings | None = None, service: Service | None = None, work
         shown = f'<p class="code">{digits[:4]} {digits[4:]}</p>' if len(digits) == 8 else ""
         name = html.escape(cfg.product_name)
         return simple_page("Link a site phone", f"<h1>Open the {name} site app</h1><p>On the phone that stays at the site, open the app, tap Scan the QR code, then scan it again or type it:</p>{shown}")
+
+    @app.get("/get/{ref}")
+    def get_app(request: Request, ref: str) -> HTMLResponse:
+        """Opened on the site phone: how to put the site app on it. Nobody signs in there."""
+        limit.check("get", who(request), 30, 600)
+        name = html.escape(cfg.product_name)
+        if not svc.app_address(ref):
+            return simple_page("Link not valid", "<h1>This link is too old</h1><p>It works for one day. In the owner app, press Get the site app again.</p>", 404)
+        google = "<li>Google may say that it can’t check such a large file. Tap <b>Download anyway</b>.</li>" if "google.com/" in cfg.site_app_url else ""
+        return simple_page("Get the site app", f"""<h1>Put {name} on this phone</h1><p>This is the phone that stays at the site on a charger, not your own mobile. It needs Android and about 2 GB of free space.</p>
+            <p><a class="btn" href="/get/{ref}/app" rel="noreferrer">Download the site app</a></p>
+            <ol class="how">{google}<li>Open the downloaded file. Android asks if this browser may install apps: tap <b>Settings</b>, allow it, and go back.</li><li>Tap <b>Install</b>, then <b>Open</b>.</li>
+            <li>In the owner app on your own mobile, press <b>It is installed</b>. It shows a picture. Here, tap <b>Scan the QR code</b> and scan it.</li></ol>
+            <p class="small soft">The app is not in the Play Store, so Android may warn that it does not know it.</p>""")
+
+    @app.get("/get/{ref}/app")
+    def get_file(request: Request, ref: str) -> RedirectResponse:
+        limit.check("get", who(request), 30, 600)
+        url = svc.app_address(ref)
+        return RedirectResponse(url or f"/get/{ref}", 302, {"Referrer-Policy": "no-referrer", "Cache-Control": "no-store"})
 
     # ---------------------------------------------------------------- the link in a message
     # Opening it changes nothing: WhatsApp and email scanners open links by themselves.

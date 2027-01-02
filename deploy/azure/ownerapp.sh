@@ -91,6 +91,6 @@ if curl -fsS --max-time 60 "$URL/api/config" | grep -q '"admin_setup":false'; th
   echo "Your admin account is set up already. Password and authenticator both lost? Run this again with NEW_CODE=1 in front."
 else
   echo "Setup code      : $SIGNUP_CODE"
-  echo "Open the admin page and set up your admin account with this code. It works once. Customers get a personal link from there."
+  echo "Open the admin page and set up your admin account with this code. It works once. Customers open the owner app and sign up themselves, once email is connected in Settings."
 fi
 echo "Email, Telegram, paid providers, plans and prices: open Settings on the admin page. No command is needed for them."

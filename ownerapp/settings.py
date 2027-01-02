@@ -19,13 +19,16 @@ class Settings:
     product_name: str = "WatchDog"  # working name
     public_url: str = ""  # start of the links in messages; found by itself on Azure Container Apps
     site_app_url: str = ""  # where a client downloads the site phone app
+    guide_url: str = ""  # a guide for customers, linked on the help page
     store: str = "sqlite"  # sqlite (own server, tests) or cosmos (Azure free tier)
     sqlite_path: str = "data/ownerapp.db"
     cosmos_endpoint: str = ""
     cosmos_key: str = field(default="", repr=False)
     cosmos_database: str = "predatoralert"
     cosmos_container: str = "watchdog"
-    signup_code: str = field(default="", repr=False)  # opens the super admin at /admin, once; customers then need an invitation. Empty = anyone may open an account
+    signup_code: str = field(default="", repr=False)  # opens the super admin at /admin, once. Empty = nobody checks who opens an account, for tests
+    open_signup: str = "yes"  # anyone opens an account with a code to their email; "" = only with an invitation
+    signups_per_day: int = 50  # new accounts that are asked for, so that nobody uses up our emails
     plans_json: str = field(default="", repr=False)
     trial_plan: str = "intermediate"
     behind_proxy: bool = False  # trust the last X-Forwarded-For address

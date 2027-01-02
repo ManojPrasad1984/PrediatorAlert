@@ -186,7 +186,7 @@ class SuperAdmin:
     # ---------------------------------------------------------------- its own profile
     def admin_state(self, account_id: str, sid: str) -> dict:
         a = self._admin(account_id)
-        return {"now": time.time(), "admin": True, "account": {"name": a["username"], "email": a["email"], "phone": a["phone"], "created": a["created"]}, "sessions": self.sessions(account_id, sid)}
+        return {"now": time.time(), "admin": True, "account": {"name": a["username"], "email": a["email"], "phone": a["phone"], "created": a["created"]}, "ready": self.ready(), "sessions": self.sessions(account_id, sid)}
 
     def admin_edit(self, account_id: str, email: str, phone: str) -> None:
         """Where test messages and security notes go. Nobody signs in with them."""

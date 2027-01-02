@@ -108,13 +108,13 @@ const top = page => h`<header class="top"><a class="logo" href="#${nav()[0][0]}"
 
 function draw() {
   if (boss) return frame(nav().some(n => n[0] === route()) || route() === 'profile' ? route() : 'overview', business.page)
-  const page = route() === 'phone' && site()?.devices.length ? 'phone' : route().startsWith('alert-') ? 'alerts' : nav().some(n => n[0] === route()) || route() === 'profile' ? route() : 'home'
+  const page = route() === 'phone' && site()?.devices.length ? 'phone' : route().startsWith('alert-') ? 'alerts' : nav().some(n => n[0] === route()) || ['profile', 'help'].includes(route()) ? route() : 'home'
   frame(page, () => PAGES[page]())
 }
 /** Redraws everything around and in a page, and keeps the focus and the scrolling. */
 function frame(page, body) {
   const waiting = boss ? 0 : S.alerts.filter(a => a.status === 'open' && a.type === 'detection').length
-  document.title = `${waiting ? `(${waiting}) ` : ''}${nav().find(n => n[0] === page)?.[1] || (page === 'profile' ? 'Profile' : 'Site phone')} · ${C.product}${boss ? ' admin' : ''}`
+  document.title = `${waiting ? `(${waiting}) ` : ''}${nav().find(n => n[0] === page)?.[1] || ({ profile: 'Profile', help: 'Help' }[page] || 'Site phone')} · ${C.product}${boss ? ' admin' : ''}`
   const focus = document.activeElement?.dataset?.key, scroll = $('.wide-scroll')?.scrollLeft
   $('#app').innerHTML = h`<div class="shell"><main id="main">${top(page)}${!boss && page !== 'home' ? nextStep() : ''}${body()}</main>
     <nav aria-label="Main"><div class="brand logo"><img src="${api.icon || '/icon.svg'}" alt="">${C.product}</div>
@@ -148,14 +148,19 @@ const shot = (s, c, btn = true) => {
 }
 
 /** The first-time guide: what is done, what comes next, and why. */
+const ways = () => Object.keys(NAMES).filter(k => C.live[k])
+/** A person without any way that reaches them now. */
+const unheard = c => !c.channels.some(k => C.live[k] && !c.unsure?.includes(k) && (k !== 'telegram' || c.telegram))
 function guide(s) {
+  const shut = s?.contacts.find(unheard), heard = s?.contacts.some(c => !unheard(c))
   const two = s?.devices.some(d => d.api === 2), zoned = s?.cameras.filter(c => c.recorder != null && !c.lost) || []
   return [
     ['Name your site', s, 'add-site', 'Name it', 'Your house, shop, resort or truck yard.'],
     ['Link the site phone', s?.devices.length, 'link', 'Link the phone', `A spare Android phone that stays at the site on a charger, on the same Wi-Fi as the cameras, with the ${C.product} site app on it.`],
     ['Add your cameras', s?.cameras.length, two ? 'open-phone' : 'how-camera', 'Add cameras', two ? 'Pick your recorder, type its password once, and tick the cameras.' : 'Do this in the site app. They then appear here by themselves.'],
-    ['Mark the places to guard', s?.no_zones || zoned.some(c => c.zones?.length) || s?.cameras.length && !zoned.length, 'pick-zone', 'Mark a place', 'Draw around a gate, a diesel tank or parked trucks. You are then only called for people there.', 'no-zones'],
-    ['Choose who is called', s?.contacts.length, 'person', 'Add a person', 'Yourself first, then a guard or a manager.'],
+    ['Mark the places to guard', s?.no_zones || zoned.some(c => c.zones?.length) || s?.cameras.length && !zoned.length, 'pick-zone', 'Mark a place', 'Draw around a gate, a diesel tank or parked trucks. You are then only alerted for people there.', 'no-zones'],
+    !ways().length ? ['Let this mobile ring', S.push_devices, 'push-on', 'Switch on alarms', 'Do this on your own mobile. It then rings for every alert, also when the app is closed.']
+      : ['Choose who is alerted', heard, shut ? 'finish-person' : 'person', shut ? 'Connect' : 'Add a person', shut ? `${shut.name} is not reachable yet. One more step connects them.` : 'Yourself first, then a guard or a manager.'],
     ['Send a test alert', s?.tested || S.alerts.some(a => a.test && a.site === s?.id), 'test', 'Send the test', 'See and hear what you and your people will get.'],
   ].map(([title, done, act, btn, why, skip]) => ({ title, done: !!done, act, btn, why, skip }))
 }
@@ -233,10 +238,10 @@ const PAGES = {
     if (!s) return needSite('People')
     const steps = [...new Set(s.contacts.map(c => c.step))], test = Object.entries(C.live).filter(([k, on]) => !on && s.contacts.some(c => c.channels.includes(k))).map(([k]) => NAMES[k])
     return h`<div class="band">${siteChips()}<div class="title"><div><h1>Who is alerted</h1><p class="soft" style="margin-top:6px">For ${s.name}. The first person to answer stops all further calls.</p></div><button class="btn" data-do="person" data-key="addperson">Add a person</button></div>
-      ${test.length ? h`<p class="note fire" style="margin-bottom:26px"><b>Test mode:</b> ${test.join(', ')} ${test.length === 1 ? 'is' : 'are'} not connected to a provider yet. The app shows what would be sent, but it does not reach anybody. App alarms on this phone do work.</p>` : ''}
+      ${test.length ? h`<p class="note fire" style="margin-bottom:26px"><b>Not available now:</b> ${test.join(', ')}. ${test.length === 1 ? 'It reaches' : 'These reach'} nobody yet. ${ways().length ? `Give these people ${ways().map(k => NAMES[k]).join(' or ')} instead.` : 'The app alarm works.'}</p>` : ''}
       <ol class="chain"><li><h3>App alarm</h3><p class="small soft">Free. Rings every phone where you switched it on, at once.</p><div class="person"><div>${S.push_devices ? `On for ${n1(S.push_devices, 'phone')}` : 'Not switched on yet'}</div><button class="btn small quiet" data-do="${pushOn ? 'push-off' : 'push-on'}" data-key="push">${pushOn ? 'Switch off here' : 'Switch on here'}</button></div></li>
       ${steps.map((n, i) => h`<li><h3>${i ? `If nobody answers in ${C.confirm} seconds` : 'First calls and messages'}</h3>${i ? '' : h`<p class="small soft">For a zone that you drew, and for a tiger, leopard, bear or elephant, at once. For anything else ${C.app_first} seconds after the app alarm.</p>`}
-        ${s.contacts.filter(c => c.step === n).map(c => h`<div class="person"><div><b>${c.name}</b><br><span class="small soft">${[c.phone, c.email, c.telegram && `Telegram: ${c.telegram_name}`].filter(Boolean).join(', ')}</span></div><span class="small">${c.channels.map(x => NAMES[x]).join(', ')}</span>${C.telegram && !c.telegram && c.channels.includes('telegram') ? h`<button class="btn small" data-do="telegram" data-id="${c.id}" data-key="t-${c.id}">Connect Telegram</button>` : ''}<button class="btn small quiet" data-do="person" data-id="${c.id}" data-key="p-${c.id}" aria-label="Edit ${c.name}">Edit</button></div>`)}</li>`)}
+        ${s.contacts.filter(c => c.step === n).map(c => h`<div class="person"><div><b>${c.name}</b><br><span class="small soft">${[c.phone, c.email, c.telegram && `Telegram: ${c.telegram_name}`].filter(Boolean).join(', ')}</span></div><span class="small">${c.channels.map(x => NAMES[x]).join(', ')}</span>${C.telegram && !c.telegram && c.channels.includes('telegram') ? h`<button class="btn small" data-do="telegram" data-id="${c.id}" data-key="t-${c.id}">Connect Telegram</button>` : ''}${c.unsure?.length ? h`<button class="btn small" data-do="agree" data-id="${c.id}" data-key="a-${c.id}">Confirm</button>` : ''}<button class="btn small quiet" data-do="person" data-id="${c.id}" data-key="p-${c.id}" aria-label="Edit ${c.name}">Edit</button></div>`)}</li>`)}
       ${steps.length ? h`<li><h3>Then once more from the top</h3><p class="small soft">After two rounds the alert is marked as not answered.</p></li>` : h`<li><h3>Nobody else yet</h3><p class="small soft">Add yourself first, then a guard or a manager.</p></li>`}</ol></div>`
   },
 
@@ -244,7 +249,7 @@ const PAGES = {
     const p = plan(), bar = (n, max) => h`<div class="bar"><i class="${n >= max ? 'full' : ''}" style="width:${Math.min(100, n / max * 100)}%"></i></div>`
     return h`<div class="band"><div class="title"><div><h1>${S.account.trial ? `You are trying ${p.name}` : `You are on ${p.name}`}</h1><p class="soft" style="margin-top:6px">Every plan has the free app alarm, camera switches and a warning when the site phone goes silent.</p></div></div>
       <div class="use"><div><b>${S.usage.cameras} of ${p.cameras}</b> active cameras${bar(S.usage.cameras, p.cameras)}</div><div><b>${S.usage.alerts} of ${p.alerts}</b> full alerts this month${bar(S.usage.alerts, p.alerts)}</div></div>
-      ${C.payments === 'test' ? h`<p class="note fire" style="margin-bottom:22px"><b>Test mode:</b> payment is not connected yet. You can change plans freely and nothing is charged. Prices are proposals, before GST.</p>` : h`<p class="note ${['due', 'over'].includes(S.billing.state) ? 'fire' : ''}" style="margin-bottom:22px">${bill()}</p>`}
+      ${C.payments === 'test' ? h`<p class="note" style="margin-bottom:22px"><b>Free for now.</b> Payment has not started, so nothing is charged. You can change plans freely. Prices may still change and are before GST.</p>` : h`<p class="note ${['due', 'over'].includes(S.billing.state) ? 'fire' : ''}" style="margin-bottom:22px">${bill()}</p>`}
       <div class="plans">${C.plans.map(x => { const mine = x.id === S.account.plan && !S.account.trial; return h`<section class="plan ${mine ? 'mine' : ''}" style="margin:0"><h2>${x.name}</h2><p class="price">${rupees(x.price)}<small> a month${x.gst ? `, ${rupees(x.total)} with GST` : ''}</small></p>
         <ul><li>${n1(x.cameras, 'active camera')}</li><li>${n1(x.alerts, 'full alert')} a month</li><li class="soft">${x.for}</li></ul>${mine ? h`<p><b>Your plan</b></p>${C.payments === 'test' ? '' : h`<button class="btn wide quiet" data-do="plan-sheet" data-id="${x.id}" data-key="plan-${x.id}">Pay the next month</button>`}` : h`<button class="btn wide" data-do="plan-sheet" data-id="${x.id}" data-key="plan-${x.id}">Choose ${x.name}</button>`}</section>` })}</div>
       <p class="small soft" style="margin-top:18px;max-width:64ch">A full alert is one call, one WhatsApp and one SMS to one person. We never hold back an alert because the month's number is used up.${C.business?.gstin ? ` ${C.business.name}, GST ${C.business.gstin}.` : ''}</p>
@@ -301,7 +306,26 @@ const PAGES = {
         ${line('Remove this site', 'Deletes its cameras, people and alerts.', b('delete-site', 'Remove'))}</section>` : ''}
       <section class="set"><h2>More</h2>
         ${line('Another site', 'A second resort, house or truck.', b('add-site', 'Add a site'))}
+        ${line('Help', 'Answers to the most common questions.', h`<a class="btn small quiet" href="#help">Open</a>`)}
         ${line('Your profile', 'Name, email, mobile, plan, password, signed-in devices and sign out.', h`<a class="btn small quiet" href="#profile">Open</a>`)}</section></div>`
+  },
+
+  help() {
+    const q = (title, ...steps) => h`<details><summary>${title}</summary><ol class="how">${steps.map(x => h`<li>${x}</li>`)}</ol></details>`, a = (href, text) => h`<a href="#${href}">${text}</a>`
+    return h`<div class="band"><div class="title"><div><h1>Help</h1><p class="soft" style="margin-top:6px">Tap a question.${S.guide_url ? h` Or read the <a href="${S.guide_url}" target="_blank" rel="noopener">guide with pictures</a>.` : ''}</p></div></div>
+      <section class="faq"><h2>Setting up</h2>
+        ${q('The site phone does not link', 'Check that the site phone has internet.', h`Use the picture under ${a('settings', 'Settings')}, Link a phone. It works for a few minutes only, so open it again when it is older.`, `Scan it inside the ${C.product} site app, with Scan the QR code. An authenticator app can't do it.`)}
+        ${q('No recorder or camera is found', 'The site phone must be on the same Wi-Fi as the recorder. A guest Wi-Fi or a second router does not work.', h`Under ${a('phone', 'Site phone')}, press Search once more.`, 'Still nothing? Press Type the address. The address is in the recorder’s network menu, for example 192.168.0.11.')}
+        ${q('The recorder refuses the login', 'Use the user name and password of the recorder itself, not of its mobile app.', 'We try a password only once, because recorders lock after a few wrong tries.', h`Check the password on the recorder’s own screen, then press Type the login under ${a('phone', 'Site phone')}.`)}</section>
+      <section class="faq"><h2>Alerts</h2>
+        ${q('My mobile does not ring', h`Under ${a('settings', 'Settings')}, switch on Alarm on this mobile, and allow notifications.`, 'On iPhone, first add this app to the Home Screen and open it from there.', 'Turn up the volume and switch off Do not disturb. Then send a test alert from Home.')}
+        ${q('Somebody gets no alerts', h`Look under ${a('people', 'People')}. Connect Telegram or Confirm next to the name means that one step is missing.`, 'In Telegram, switch on the sound for our chat.')}
+        ${q('Too many false alerts', h`Under ${a('cameras', 'Cameras')}, draw a zone around the place that matters. People elsewhere in the picture then no longer alert you.`, 'Set the hours, for example only at night.', 'Answer false ones with False alarm.')}</section>
+      <section class="faq"><h2>Daily use</h2>
+        ${q('The site phone is silent', 'Check that it is on, on its charger, and that the site has internet.', 'Open the site app on it once.', 'Nobody watches the site until it reports again.')}
+        ${q('New site phone, or it was stolen', h`For a new phone choose Replace under ${a('phone', 'Site phone')}. Cameras and settings are kept.`, 'If it was stolen, choose Unlink there. Its access ends at once.')}
+        ${q('New mobile or laptop', 'Open this web address there and sign in. Everything is there.', h`Sign out the old one under ${a('profile', 'Profile')}, Signed-in devices.`)}
+        ${q('I forgot my password', 'On the sign-in page, press Forgot password. You need two proofs, such as a code from your email and your recovery code.', h`Lost the recovery code? Make a new one under ${a('profile', 'Profile')} while you are still signed in somewhere.`)}</section></div>`
   },
 
   profile() {
@@ -316,6 +340,7 @@ const PAGES = {
       <section class="set"><h2>Security</h2>
         ${line('Password', 'At least 10 characters, and used nowhere else.', b('password', 'Change'))}
         ${line('Extra sign-in lock', S.account.two_step ? 'On. Signing in also needs a 6-digit code from the authenticator app on your mobile.' : 'Off. Switch it on, so that a stolen password is not enough. You need a free authenticator app on your mobile. It has nothing to do with the site phone.', b(S.account.two_step ? 'two-off' : 'two-on', S.account.two_step ? 'Switch off' : 'Switch on'))}
+        ${line('Recovery code', 'Gets you back in when you forget your password. Lost it? Make a new one while you are signed in.', b('new-recovery', 'New code'))}
         ${line('Signed-in devices', 'New laptop or mobile? Sign in there, and sign out the old one here.', b('devices', 'See devices'))}
         ${line('Sign out here', 'This device stops ringing until you sign in again.', b('logout', 'Sign out'))}</section>
       <section class="set"><h2>Your data</h2>
@@ -324,7 +349,7 @@ const PAGES = {
   },
 }
 const bill = () => { const b = S.billing, d = new Date(b.until * 1000).toLocaleDateString('en-IN', { day: 'numeric', month: 'long' }); return { paid: b.trial ? `Your free trial runs until ${d}.` : b.until ? `Paid until ${d}. Choose a plan any time to add a month.` : 'Nothing to pay.', soon: `${b.trial ? 'Your free trial' : 'Your paid month'} ends on ${d}. Choose a plan to go on.`, due: `Please pay: ${b.trial ? 'the trial' : 'your month'} ended on ${d}. Everything still works for a few days.`, over: `Not paid since ${d}. Calls, SMS and WhatsApp have stopped. App alarms, Telegram and email still work.` }[b.state] || '' }
-const proof = k => S.account[k + '_ok'] ? C.codes[k] ? 'Confirmed. It gets a code for every security step.' : 'Confirmed.' : !C.codes[k] ? `Test mode: codes by ${KIND[k]} are not connected yet, so none are asked.` : 'Not confirmed yet.'
+const proof = k => S.account[k + '_ok'] ? C.codes[k] ? 'Confirmed. It gets a code for every security step.' : 'Confirmed.' : !C.codes[k] ? `Not checked yet: we can’t send codes to ${KIND[k]} now, so none are asked.` : 'Not confirmed yet.'
 const needSite = title => h`<div class="band"><h1>${title}</h1><div class="empty" style="margin-top:22px"><h3>Name your site first</h3><p class="soft">Your resort, house or truck yard.</p><button class="btn" data-do="add-site">Name it</button></div></div>`
 
 const BRAND = { CP_PLUS: 'CP PLUS recorder', HIKVISION: 'Hikvision recorder', OTHER: 'Camera or recorder' }, JOB = { search: 'Search', list_channels: 'Camera list', retry_login: 'Login', test_detection: 'Detection test', test_alert: 'Test alert', load_test: 'Load test', stop_load_test: 'Load test stopped', photo: 'Photos' }
@@ -354,19 +379,19 @@ function ask(title, fields, button, send, opts = {}) {
 }
 const val = s => flat(s) // for use inside attribute strings
 
-const KIND = { email: 'email', phone: 'mobile', app: 'authenticator app' }
+const KIND = { email: 'your email', phone: 'your mobile', app: 'your authenticator app', their_email: 'their email', their_phone: 'their mobile' }
 /** The dialog for the codes. Resolves when they were right, rejects when it is closed. */
 function prove(e) {
   return new Promise((resolve, reject) => {
     const d = $('#verify'), kinds = Object.keys(e.to), both = kinds.length > 1, sent = kinds.filter(k => k !== 'app')
     let passed = false, wait = e.failed.phone && C.codes_by === 'telegram' ? 0 : 60, timer
-    const where = k => e.to[k] ? `${KIND[k]} ${e.to[k]}` : KIND[k]
-    const problem = failed => kinds.map(k => failed[k] && h`<p class="note fire small" data-failed="${k}"><b>Code to your ${KIND[k]}:</b> ${failed[k]}</p>`)
-    d.innerHTML = h`<div class="sheet"><header><h2 id="verify-title">${e.two_of ? 'Type two codes' : both ? 'Type both codes' : 'Type the code'}</h2><button class="x" data-do="verify-close" aria-label="Close">${icon('x')}</button></header>
-      <p>${e.two_of ? 'If this account exists, we have sent a code to its ' + kinds.map(k => KIND[k]).join(' and its ') + '. Fill in any two of these.' : sent.length ? `We sent a code to your ${sent.map(where).join(' and your ')}.${e.to.app != null ? ' Your authenticator app shows the other.' : ''}` : 'Your authenticator app shows it.'} This keeps your account yours.</p>
+    const theirs = kinds.some(k => k.startsWith('their')), where = k => e.to[k] ? `${KIND[k]} ${e.to[k]}` : KIND[k]
+    const problem = failed => kinds.map(k => failed[k] && h`<p class="note fire small" data-failed="${k}"><b>Code to ${KIND[k]}:</b> ${failed[k]}</p>`)
+    d.innerHTML = h`<div class="sheet"><header><h2 id="verify-title">${theirs ? 'Ask for their yes' : e.two_of ? 'Type two codes' : both ? 'Type both codes' : 'Type the code'}</h2><button class="x" data-do="verify-close" aria-label="Close">${icon('x')}</button></header>
+      <p>${theirs ? `We sent a code to ${sent.map(where).join(' and ')}. Ask this person to tell it to you. So nobody is alerted who did not say yes.` : e.two_of ? `If this account exists, we have sent a code to ${sent.map(k => KIND[k]).join(' and ')}. Fill in any two of these.` : sent.length ? `We sent a code to ${sent.map(where).join(' and ')}.${e.to.app != null ? ' Your authenticator app shows the other.' : ''}` : 'Your authenticator app shows it.'}${theirs ? '' : ' This keeps your account yours.'} ${sent.some(k => k.endsWith('email')) ? 'No email after a minute? Look in the spam folder.' : ''}</p>
       ${e.to.phone && C.codes_by === 'telegram' ? h`<p class="note small">The mobile code comes in <b>Telegram</b>. First time? <a href="https://t.me/${C.telegram}" target="_blank" rel="noopener">Open our bot</a>, press Start, share your number, then tap Send again here.</p>` : ''}
       ${e.sample ? h`<p class="note small">${e.sample}</p>` : ''}<div id="v-failed">${problem(e.failed)}</div>
-      <form data-form="verify">${kinds.map(k => h`<label class="f" for="v-${k}">Code from your ${KIND[k]}<input class="digits" id="v-${k}" name="${k}" inputmode="numeric" autocomplete="${k === 'phone' ? 'one-time-code' : 'off'}" maxlength="8" placeholder="000000"></label>`)}
+      <form data-form="verify">${kinds.map(k => h`<label class="f" for="v-${k}">Code from ${KIND[k]}<input class="digits" id="v-${k}" name="${k}" inputmode="numeric" autocomplete="${k === 'phone' ? 'one-time-code' : 'off'}" maxlength="8" placeholder="000000"></label>`)}
       ${e.recovery ? h`<label class="f" for="v-recovery" id="v-rescue" ${e.two_of ? '' : raw('hidden')}>Recovery code<small>You saved it when you opened the account.${e.two_of ? '' : ' Leave the code you can’t get empty.'}</small><input id="v-recovery" name="recovery" maxlength="30" autocomplete="off" autocapitalize="characters" placeholder="ABCD-EFGH-JKLM-NPQR"></label>` : ''}
       <p class="err" role="alert"></p><button class="btn wide">Continue</button></form>
       <div class="row" style="gap:0 22px">${sent.length ? h`<button class="link" data-do="verify-again" disabled>Send again</button>` : ''}${e.recovery && !e.two_of ? h`<button class="link" data-do="verify-rescue">${both ? 'Can’t get one of them?' : 'No access to it?'}</button>` : ''}</div></div>`
@@ -379,7 +404,7 @@ function prove(e) {
     ACTIONS['verify-again'] = async () => { const x = await post('/verify/again', { ticket: e.ticket }); $('#v-failed').innerHTML = h`${problem(x.failed)}`; wait = 60; if (!Object.keys(x.failed).length) toast('New codes are on their way.') }
     forms.verify = async v => {
       let x
-      try { x = await post('/verify', { ticket: e.ticket, email: v.email || '', phone: v.phone || '', app: v.app || '', recovery: v.recovery || '' }) } catch (err) { done(err.done); throw err }
+      try { x = await post('/verify', { ticket: e.ticket, email: v.email || '', phone: v.phone || '', app: v.app || '', their_email: v.their_email || '', their_phone: v.their_phone || '', recovery: v.recovery || '' }) } catch (err) { done(err.done); throw err }
       passed = true
       if (!x.recovery) return d.close()
       d.innerHTML = h`<div class="sheet"><h2 id="verify-title">Save your new recovery code</h2><p>The old one is used up. Take a screenshot or write this one down.</p><p class="recovery">${x.recovery}</p><p class="small soft">If you lost your mobile, now enter your new number in your profile.</p><button class="btn wide" data-do="verify-close">I have saved it</button></div>`
@@ -393,7 +418,7 @@ async function openAlert(id) {
   let a
   try { a = allAlerts().find(x => x.id === id) || await get('/alerts/' + id) } catch (e) { toast(e.message); return history.replaceState(null, '', '#alerts') }
   if (a.type === 'health') return sheet(`Message from ${a.site_name}`, h`<p>${a.text}</p><p class="soft">${dayOf(a.ts, a.timezone)}, ${clock(a.ts, a.timezone)}</p>`)
-  const res = m => ({ test: 'Test mode, not sent', sent: 'Sent', failed: 'Could not be sent', cancelled: 'Not needed', queued: 'Waiting', sending: 'Sending' })[m.status]
+  const res = m => ({ test: 'Not available, not sent', sent: 'Sent', failed: 'Could not be sent', cancelled: 'Not needed', queued: 'Waiting', sending: 'Sending' })[m.status]
   sheet(`${titleAt(a)}`, h`
     ${a.photos ? h`<div class="pics">${Array.from({ length: a.photos }, (_, i) => h`<img class="big" src="${api.photo(a, i)}" alt="Photo ${i + 1} of ${a.photos}">`)}</div>` : ''}
     <p>${where(a)}, ${dayOf(a.ts, a.timezone)}, ${clock(a.ts, a.timezone)}${a.confidence ? `. The detector is ${Math.round(a.confidence * 100)}% sure` : ''}.${a.repeats ? ` Seen ${n1(a.repeats, 'more time')} shortly after.` : ''}</p>
@@ -562,47 +587,58 @@ ask('Extra sign-in lock', h`<ol class="how"><li>On your own mobile, install an a
   async 'end-others'() { await post('/sessions/end-others'); await ACTIONS.devices(); await refresh(); toast('All other devices are signed out.') },
   copy: async d => { await navigator.clipboard.writeText(d.text); toast('Copied.') },
   replace: d => { const p = site().devices.find(x => x.id === d.id); sheet(`Replace ${p.name}`, h`<p>The new phone takes over the camera names, switches and alert times.</p><ol class="how"><li>Put the new phone on a charger, on the same Wi-Fi as the cameras.</li><li>Type the recorder's password here once more. It was locked for the old phone only, so nobody can copy it.</li><li>The old phone keeps watching until the new one sees a camera. Then it is signed off.</li></ol><button class="btn wide" data-do="link" data-id="${p.id}">Continue</button>`) },
+  async 'site-app'(d) {
+    const r = await post('/site-app')
+    sheet('Put the site app on the phone', h`<ol class="how"><li>Take the Android phone that stays at the site. Connect it to the same Wi-Fi as the cameras.</li><li>Scan this picture with its camera, or send it the link.</li><li>Press <b>Download the site app</b> there and install it.</li></ol>
+      ${scan('site', 'the camera of the site phone', 'It opens a page with the download.', r.qr, 'QR code with the download page', h`<div class="row"><button class="btn small quiet" data-do="copy" data-text="${r.url}">Copy link</button><a class="btn small quiet" href="https://wa.me/?text=${encodeURIComponent(`Open this on the phone that stays at the site, to get the ${C.product} site app: ${r.url}`)}" target="_blank" rel="noopener">Send by WhatsApp</a></div><p class="small">Works for one day</p>`)}
+      <button class="btn wide" data-do="link" data-has="1" data-id="${d.id || ''}">It is installed</button>`)
+  },
   async link(d) {
+    if (S.site_app && !d.has) return ACTIONS['site-app'](d)
     const s = site(), before = new Set(s.devices.map(d => d.id)), r = await post(`/sites/${s.id}/link-code`, { replaces: d.id || '' })
-    const app = C.site_app_url ? h`<a href="${C.site_app_url}" target="_blank" rel="noopener">Get the site app</a>` : `the ${C.product} site app`
     const timer = setInterval(async () => {
       try { await refresh() } catch { return }
       const now = S.sites.find(x => x.id === s.id)?.devices.find(d => !before.has(d.id))
       if (now) { clearInterval(timer); sheet('Phone linked', h`<p class="note good"><b>${now.name}</b> now belongs to ${s.name}.</p><p>${now.replaces ? now.api === 2 ? 'Next, type the recorder’s password here. As soon as the new phone sees a camera it takes over, and you get a message.' : 'Next, add the recorder on the new phone. As soon as it sees a camera it takes over, and you get a message. Then you can switch the old phone off.' : now.api === 2 ? 'Next, choose your recorder and cameras here. Nothing more to do on that phone.' : 'Next, add the recorder or cameras on that phone. They appear here by themselves.'}</p><button class="btn wide" data-do="close">Done</button>`, now.api === 2 && (() => { phoneId = now.id; location.hash = 'phone' })) }
     }, 4000)
-    sheet('Link the site phone', h`<ol class="how"><li>On the phone that stays at the site, open ${app}.</li><li>Tap <b>Scan the QR code</b>.</li><li>Scan this picture, or type the code.</li></ol>
+    sheet('Link the site phone', h`<ol class="how"><li>On the phone that stays at the site, open the ${C.product} site app.</li><li>Tap <b>Scan the QR code</b>.</li><li>Scan this picture, or type the code.</li></ol>
       ${scan('site', `the ${C.product} site app`, 'On the phone that stays at the site. Not with an authenticator app.', r.qr, 'QR code with the link code', h`<p class="code">${r.code.slice(0, 4)}<br>${r.code.slice(4)}</p><p class="small">Works once, for ${r.seconds / 60} minutes</p>`)}
       <p class="note">Waiting for the phone. This changes by itself.</p>`, () => clearInterval(timer))
   },
   person(d) {
     const s = site(), c = s.contacts.find(x => x.id === d.id), last = Math.max(0, ...s.contacts.map(x => x.step))
-    const v = c || { name: s.contacts.length ? '' : S.account.name, phone: '', email: '', step: Math.min(5, last + 1), channels: Object.keys(NAMES).filter(k => k !== 'email' && C.live[k]).length ? Object.keys(NAMES).filter(k => k !== 'email' && C.live[k]) : ['call', 'whatsapp', 'sms'] }
+    if (!c && !ways().length) return sheet('Only the app alarm works now', h`<p>Telegram, email and calls are not available yet. Sign in on each mobile that should ring, and switch on the alarm there.</p><button class="btn wide" data-do="push-on">Switch on alarms here</button>`)
+    let made
+    const v = c || { name: s.contacts.length ? '' : S.account.name, phone: s.contacts.length ? '' : S.account.phone, email: s.contacts.length ? '' : S.account.email, step: Math.min(5, last + 1), channels: ways().filter(k => k !== 'email').length ? ways().filter(k => k !== 'email') : ways() }
     const order = ['First', 'Second', 'Third', 'Fourth', 'Fifth']
     ask(c ? c.name : 'Add a person', h`${field('name', 'Name', `required maxlength="100" autocomplete="name" value="${val(v.name)}"`)}${field('phone', 'Mobile number', `type="tel" inputmode="tel" autocomplete="tel" placeholder="98765 43210" value="${val(v.phone)}"`)}
-      <fieldset><legend>Reach them by</legend><div class="picks">${Object.entries(NAMES).map(([k, name]) => h`<label><input type="checkbox" name="channels" value="${k}" ${v.channels.includes(k) ? raw('checked') : ''}><span>${name}${C.live[k] ? '' : h`<br><small>test mode</small>`}</span></label>`)}</div></fieldset>
+      <fieldset><legend>Reach them by</legend><div class="picks">${Object.entries(NAMES).filter(([k]) => C.live[k] || c?.channels.includes(k)).map(([k, name]) => h`<label><input type="checkbox" name="channels" value="${k}" ${v.channels.includes(k) ? raw('checked') : ''}><span>${name}${C.live[k] ? '' : h`<br><small>not available now</small>`}</span></label>`)}</div></fieldset>
       ${field('email', 'Email', `type="email" autocomplete="email" value="${val(v.email)}"`, 'Only needed for email alerts.')}
       <label class="f" for="f-step">When<select id="f-step" name="step">${order.slice(0, Math.min(5, Math.max(last + 1, v.step))).map((o, i) => h`<option value="${i + 1}" ${v.step === i + 1 ? raw('selected') : ''}>${o}${s.contacts.some(x => x.step === i + 1 && x !== c) ? `, together with ${s.contacts.filter(x => x.step === i + 1 && x !== c).map(x => x.name).join(', ')}` : ''}</option>`)}</select></label>`,
-    'Save', x => api.call(c ? 'PUT' : 'POST', `/sites/${s.id}/contacts${c ? '/' + c.id : ''}`, { name: x.name, phone: x.phone, email: x.email, step: +x.step, channels: x.all('channels') }),
-    { after: c && h`${c.telegram ? h`<button class="link" data-do="telegram-off" data-id="${c.id}">Disconnect Telegram (${c.telegram_name})</button>` : ''}<button class="link" data-do="remove-person" data-id="${c.id}">Remove ${c.name}</button>` })
+    'Save', async x => { made = await api.call(c ? 'PUT' : 'POST', `/sites/${s.id}/contacts${c ? '/' + c.id : ''}`, { name: x.name, phone: x.phone, email: x.email, step: +x.step, channels: x.all('channels') }) },
+    { then: () => { const now = site().contacts.find(y => y.id === made?.id); C.telegram && now?.channels.includes('telegram') && !now.telegram ? ACTIONS.telegram(now) : toast('Saved.') }, after: c && h`${c.telegram ? h`<button class="link" data-do="telegram-off" data-id="${c.id}">Disconnect Telegram (${c.telegram_name})</button>` : ''}<button class="link" data-do="remove-person" data-id="${c.id}">Remove ${c.name}</button>` })
   },
+  'finish-person': () => { const c = site().contacts.find(unheard); return C.telegram && c.channels.includes('telegram') && !c.telegram ? ACTIONS.telegram(c) : c.unsure?.length ? ACTIONS.agree(c) : ACTIONS.person(c) },
   async telegram(d) {
     const s = site(), c = s.contacts.find(x => x.id === d.id), r = await post(`/sites/${s.id}/contacts/${c.id}/telegram`)
     const timer = setInterval(async () => { try { await refresh() } catch { return } const now = S.sites.find(x => x.id === s.id)?.contacts.find(x => x.id === c.id); if (now?.telegram) { clearInterval(timer); closeSheet(); toast(`${now.telegram_name} is connected on Telegram.`) } }, 4000)
     sheet(`Connect ${c.name} on Telegram`, h`<ol class="how"><li>${c.name} opens this link on their own phone. The free Telegram app must be on it.</li><li>They press Start. That is all.</li></ol>${scan('site', `the camera of ${c.name}'s own mobile`, 'Telegram then opens by itself.', r.qr, 'QR code with the Telegram link', h`<div class="row"><a class="btn" href="${r.url}" target="_blank" rel="noopener">Open on this phone</a><button class="btn quiet" data-do="copy" data-text="${r.url}">Copy link</button><a class="btn quiet" href="https://wa.me/?text=${encodeURIComponent(`Press this link and then Start, to get alerts from ${s.name} on Telegram: ${r.url}`)}" target="_blank" rel="noopener">Send by WhatsApp</a></div>`)}<p class="small soft">The link is only for ${c.name} and works for one person.</p>`, () => clearInterval(timer))
   },
+  agree: async d => { const c = site().contacts.find(x => x.id === d.id); await api.call('PUT', `/sites/${site().id}/contacts/${c.id}`, { name: c.name, phone: c.phone, email: c.email, step: c.step, channels: c.channels }); await refresh(); toast(`${c.name} is confirmed.`) },
   'telegram-off': async d => { await api.call('DELETE', `/sites/${site().id}/contacts/${d.id}/telegram`); closeSheet(); await refresh(); toast('Disconnected.') },
   async 'remove-person'(d) { await api.call('DELETE', `/sites/${site().id}/contacts/${d.id}`); closeSheet(); await refresh(); toast('Removed.') },
   'remove-camera': async d => { await api.call('DELETE', `/sites/${site().id}/cameras/${d.id}`); closeSheet(); await refresh(); toast('Removed.') },
   'plan-sheet'(d) {
     const p = C.plans.find(x => x.id === d.id)
     if (C.payments !== 'test' && p.total > 0) return ask(p.name, h`<p class="price">${rupees(p.total)}<small> for one month${p.gst ? `, with ${rupees(p.gst)} GST` : ''}</small></p><p>${n1(p.cameras, 'active camera')} and ${n1(p.alerts, 'full alert')} a month. It starts when the payment is done. What is left of your present month counts.</p><p class="small soft">You pay on Razorpay’s page by UPI or card. We never see your card. Nothing is taken by itself next month.</p>`, 'Go to payment', async () => { const r = await post('/plan', { plan: p.id }); if (r.pay) location.href = r.pay })
-    ask(`Choose ${p.name}`, h`<p class="price">${rupees(p.price)}<small> a month, before GST</small></p><p>${n1(p.cameras, 'active camera')} and ${n1(p.alerts, 'full alert')} a month. It starts at once.</p><p class="note fire"><b>Test mode:</b> no payment is taken. This is where UPI or card payment will be.</p>`, 'Start without payment', () => post('/plan', { plan: p.id }))
+    ask(`Choose ${p.name}`, h`<p class="price">${rupees(p.price)}<small> a month, before GST</small></p><p>${n1(p.cameras, 'active camera')} and ${n1(p.alerts, 'full alert')} a month. It starts at once.</p><p class="note">Payment has not started yet. Nothing is charged now.</p>`, 'Start without payment', () => post('/plan', { plan: p.id }))
   },
   'rename-me': () => ask('Your name', field('name', 'Name', `required maxlength="100" value="${val(S.account.name)}"`, 'Shown when you answer an alert.'), 'Save', v => api.call('PATCH', '/me', { name: v.name })),
   password: () => ask('Change password', h`${field('old', 'Present password', 'type="password" required autocomplete="current-password"')}${field('new', 'New password', 'type="password" required minlength="10" autocomplete="new-password"', 'At least 10 characters.')}`, 'Change it', v => post('/password', { old: v.old, new: v.new })),
-  'change-email': () => ask('Change your email', h`${field('email', 'New email', 'type="email" required maxlength="200" autocomplete="email"', C.codes.email ? 'We send a code to it.' : 'Test mode: we can’t check it yet, so type it with care. You sign in with it.')}${field('password', 'Your password', 'type="password" required autocomplete="current-password"')}`, 'Change it', v => post('/email', { email: v.email, password: v.password })),
+  'change-email': () => ask('Change your email', h`${field('email', 'New email', 'type="email" required maxlength="200" autocomplete="email"', C.codes.email ? 'We send a code to it.' : 'We can’t check it now, so type it with care. You sign in with it.')}${field('password', 'Your password', 'type="password" required autocomplete="current-password"')}`, 'Change it', v => post('/email', { email: v.email, password: v.password })),
   'confirm-email': () => ask('Confirm your email', field('password', 'Your password', 'type="password" required autocomplete="current-password"', `We send a code to ${S.account.email}.`), 'Send the code', v => post('/email', { email: S.account.email, password: v.password })),
-  'change-phone': () => ask('Your mobile number', field('phone', 'Mobile number', `type="tel" inputmode="tel" required maxlength="25" autocomplete="tel" placeholder="98765 43210" value="${val(S.account.phone)}"`, C.codes.phone ? 'We send a code to it.' : 'Test mode: saved, but not checked yet.'), 'Save', v => post('/phone', { phone: v.phone })),
+  'change-phone': () => ask('Your mobile number', field('phone', 'Mobile number', `type="tel" inputmode="tel" required maxlength="25" autocomplete="tel" placeholder="98765 43210" value="${val(S.account.phone)}"`, C.codes.phone ? 'We send a code to it.' : 'Saved, but not checked yet.'), 'Save', v => post('/phone', { phone: v.phone })),
+  'new-recovery': async () => saveCode((await post('/recovery')).recovery, 'The old code no longer works.'),
   async logout() { if (window.DEMO) return toast('Not part of the demo.'); await pushOff(true); await post('/logout'); S = null; door() },
   'delete-me': () => ask('Delete your account?', h`<p>All sites, cameras, people and alerts are deleted, and the site phones stop reporting. It cannot be undone.</p>${field('password', 'Your password', 'type="password" required autocomplete="current-password"')}`, 'Delete everything', async v => { await post('/delete-account', { password: v.password }); S = null; door() }, { fire: 1 }),
   sound: () => { siren(); setTimeout(quiet, 2500) },
@@ -680,7 +716,7 @@ async function door(mode, note = '') {
   const mail = field('email', 'Email', `type="email" required maxlength="200" autocomplete="username" ${guest ? `readonly value="${val(guest)}"` : ''}`)
   const M = {
     login: ['Sign in', h`${mail}${field('password', 'Password', 'type="password" required autocomplete="current-password"')}<div id="step2" hidden>${field('code', '6-digit code', 'inputmode="numeric" autocomplete="one-time-code" maxlength="8"', 'From your authenticator app. Lost it? Use Forgot password with your recovery code.')}</div>`, 'Sign in', v => post('/login', v)],
-    signup: [guest ? 'Welcome. Open your account' : 'Open an account', h`${field('name', 'Your name', 'required maxlength="100" autocomplete="name"')}${mail}${field('phone', 'Mobile number', 'type="tel" inputmode="tel" required maxlength="25" autocomplete="tel" placeholder="98765 43210"', C.codes.email && C.codes.phone ? 'We send a code to both your email and your mobile.' : '')}${field('password', 'Password', 'type="password" required minlength="10" autocomplete="new-password"', 'At least 10 characters.')}`, 'Start the free trial', v => post('/signup', { ...v, invite: guest ? token : '' })],
+    signup: [guest ? 'Welcome. Open your account' : 'Open an account', h`${field('name', 'Your name', 'required maxlength="100" autocomplete="name"')}${mail}${field('phone', 'Mobile number', 'type="tel" inputmode="tel" required maxlength="25" autocomplete="tel" placeholder="98765 43210"', C.codes.email && C.codes.phone ? 'We send a code to both your email and your mobile.' : C.codes.email ? 'We send a code to your email only.' : '')}${field('password', 'Password', 'type="password" required minlength="10" autocomplete="new-password"', 'At least 10 characters.')}`, 'Start the free trial', v => post('/signup', { ...v, invite: guest ? token : '' })],
     reset: ['New password', h`${mail}${C.codes.email || C.codes.phone ? '' : field('recovery', 'Recovery code', 'required maxlength="30" autocomplete="off" autocapitalize="characters" placeholder="ABCD-EFGH-JKLM-NPQR"', 'You saved it when you opened the account.')}${field('password', 'New password', 'type="password" required minlength="10" autocomplete="new-password"')}`, 'Set the new password', v => post('/reset', v)],
   }[mode]
   forms.door = async v => {
@@ -690,8 +726,8 @@ async function door(mode, note = '') {
     store.set('known', 1); await start()
     if (r.recovery) saveCode(r.recovery, C.codes.email || C.codes.phone ? 'It gets you back in when you lose your mobile or your email.' : 'It is the only way back in if you forget your password.')
   }
-  $('#app').innerHTML = h`<div class="door"><div class="scene">${SCENE}<p class="logo"><img src="${api.icon || '/icon.svg'}" alt="">${C.product}</p><div><h1>Know what is at your gate tonight</h1><p style="margin-top:10px;max-width:40ch">Your own cameras, watched all night. You are called when a stranger comes, or a wild animal where you need it.</p></div></div>
-    <div class="form"><div><h2 style="font-size:30px">${M[0]}</h2>${note ? h`<p class="note">${note}</p>` : ''}${C.admin_setup && !guest ? h`<p class="note small"><b>Is this your business?</b> <a href="/admin">Set up your admin account</a> with the setup code from Azure.</p>` : ''}${mode === 'signup' && !(C.codes.email && C.codes.phone) ? h`<p class="note small"><b>Test mode:</b> ${['email', 'phone'].filter(k => !C.codes[k]).map(k => KIND[k]).join(' and ')} codes are not connected yet, so we don’t check ${C.codes.email || C.codes.phone ? 'that one' : 'them'}.</p>` : ''}<form data-form="door">${M[1]}<p class="err" role="alert"></p><button class="btn wide">${M[2]}</button></form>
+  $('#app').innerHTML = h`<div class="door"><div class="scene">${SCENE}<p class="logo"><img src="${api.icon || '/icon.svg'}" alt="">${C.product}</p><div><h1>Know what is at your gate tonight</h1><p style="margin-top:10px;max-width:40ch">Your own cameras, watched all night. You are alerted when a stranger comes, or a wild animal where you need it.</p></div></div>
+    <div class="form"><div><h2 style="font-size:30px">${M[0]}</h2>${note ? h`<p class="note">${note}</p>` : ''}${mode === 'signup' && !guest ? h`<p class="soft">Free to try. You set up everything yourself in about 20 minutes.</p>` : ''}<form data-form="door">${M[1]}<p class="err" role="alert"></p><button class="btn wide">${M[2]}</button></form>
     <div class="row" style="gap:0 22px">${mode !== 'login' ? h`<button class="link" data-do="mode" data-id="login">I have an account</button>` : h`${guest || open ? h`<button class="link" data-do="mode" data-id="signup">Open an account</button>` : ''}<button class="link" data-do="mode" data-id="reset">Forgot password</button>`}<a class="link" href="/demo">Look around first</a></div></div></div></div>`
 }
 

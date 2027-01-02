@@ -10,6 +10,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
+import json
 import logging
 import re
 import secrets
@@ -108,13 +109,13 @@ class Service(SuperAdmin, SitePhones, TelegramBot, Payments, Business, Desk, Log
     def signup(self, email: str, password: str, name: str, invite: str = "", device: str = "", phone: str = "", ticket: str = "") -> tuple[str, str, str]:
         """Returns (session token, device token, recovery code). The recovery code is shown only now.
 
-        With a setup code on the server, an account needs a personal invitation from the admin.
+        Anyone may open one with a code to their email, or with a personal invitation from the admin (`open_now`).
         Email and mobile are proved with a code before anything is stored."""
         email, name, mobile = email.strip().lower(), name.strip(), clean_phone(phone)
-        found = None
-        if self.cfg.signup_code:
+        found, closed = None, not self.open_now()
+        if invite or closed:
             if not invite:
-                raise Problem("You need a personal invitation to open an account. Ask us for one.")
+                raise Problem("New accounts can't be opened here just now. With a personal invitation link you can.")
             found = self._invite(invite)
             if not found:
                 raise Problem("This invitation is used, cancelled or too old. Ask us for a new one.", 404)
@@ -127,11 +128,17 @@ class Service(SuperAdmin, SitePhones, TelegramBot, Payments, Business, Desk, Log
         if not mobile and (phone.strip() or self.codes.live()["phone"]):
             raise Problem("Please enter a 10-digit mobile number, or one that starts with + and the country code.")
         self._check_new_password(password)
+        if not ticket and not found:
+            self._one_more_signup()
         if self.store.get("email", digest(email)):
+            if self.cfg.signup_code and not found:  # only the mailbox learns that, not who asks
+                self._already_here(email, mobile)
             raise Problem("There is already an account with this email. Sign in instead.")
         proved = self.codes.require("signup", digest(f"{email} {mobile}"), ticket, {"email": email, "phone": mobile}, proved=False)
+        if self.cfg.signup_code and not found and not proved:
+            raise Problem("New accounts can't be opened just now. Please try again later.", 503)
         with self._locks["invite"]:
-            if self.cfg.signup_code:
+            if found:
                 found = self._invite(invite)  # used at the same moment
                 if not found:
                     raise Problem("This invitation is used, cancelled or too old. Ask us for a new one.", 404)
@@ -140,6 +147,28 @@ class Service(SuperAdmin, SitePhones, TelegramBot, Payments, Business, Desk, Log
                 found.update(status="used", used_at=time.time())
                 self.store.put("invite", found, 90 * 86400)
         return made
+
+    def open_now(self) -> bool:
+        """Without an invitation only while we can check the email: a made-up address must not get an account."""
+        return not self.cfg.signup_code or bool(self.cfg.open_signup and self.codes.live()["email"])
+
+    def _one_more_signup(self) -> None:
+        if not self.cfg.signup_code:
+            return
+        day = f"signups-{datetime.now(ZoneInfo('Asia/Kolkata')):%Y-%m-%d}"
+        with self._locks["invite"]:
+            n = (self.store.get("code", day) or {"n": 0})["n"]
+            if n >= self.cfg.signups_per_day:
+                log.error("The daily limit of new accounts is reached (%s)", self.cfg.signups_per_day)
+                raise Problem("Many people are joining today. Please try again tomorrow.", 429)
+            self.store.put("code", {"id": day, "n": n + 1}, 2 * 86400)
+
+    def _already_here(self, email: str, mobile: str) -> None:
+        """Looks exactly like a new account, up to the code that never comes. The owner gets a note instead."""
+        if not self.codes._may_send("email", email, False):
+            self._tell_now(Outgoing("email", "", email, f"{self.cfg.product_name}: you already have an account",
+                                    "Somebody, perhaps you, tried to open an account with this email. You have one already: choose Sign in, or Forgot password.\n\nThis was not you? Then you need to do nothing."))
+        self.codes.require("signup", "taken", "", {"email": email, "phone": mobile}, proved=False, real=False)
 
     # ---------------------------------------------------------------- invitations
     def invite(self, account_id: str, email: str, note: str = "") -> dict:
@@ -479,6 +508,8 @@ class Service(SuperAdmin, SitePhones, TelegramBot, Payments, Business, Desk, Log
         self._check_new_password(password)
         found = self._account_by_email(email)
         to = self._addresses(found[1]) if found else {"email": email.strip().lower(), "phone": ""}
+        if self.codes.live()["email"] and not self.codes.live()["phone"]:  # then the authenticator can be the second proof
+            to["app"] = found[0] if found and found[1].get("totp") else ""
         proved = self.codes.require("reset", digest(email.strip().lower()), ticket, to, recovery=found[1]["recovery"] if found else "", proved=False, two_of=True, real=bool(found))
         if not found or (not proved and not hmac.compare_digest(found[1]["recovery"], recovery_hash(recovery))):
             raise Problem("The email or the recovery code is not right.", 401)
@@ -504,6 +535,14 @@ class Service(SuperAdmin, SitePhones, TelegramBot, Payments, Business, Desk, Log
             self.store.put(acct(account_id), account)
             self._end_sessions(account_id, keep=sid)
         self._tell(account["email"], "password changed", "Your password was changed and your other devices were signed out.")
+
+    def new_recovery(self, account_id: str) -> str:
+        """For an owner who lost the code but is still signed in. The old one stops working."""
+        with self._locks[account_id]:
+            account, code = self._account(account_id), self._recovery()
+            self.store.put(acct(account_id), {**account, "recovery": recovery_hash(code)})
+        self._tell(account["email"], "new recovery code", "A new recovery code was made in the app. The old one no longer works.")
+        return code
 
     def rename(self, account_id: str, name: str) -> None:
         if not name.strip():
@@ -646,7 +685,7 @@ class Service(SuperAdmin, SitePhones, TelegramBot, Payments, Business, Desk, Log
             self.wake_cameras(site, camera_id)
 
     # ---------------------------------------------------------------- contacts
-    def save_contact(self, account_id: str, site_id: str, contact_id: str | None, data: dict) -> str:
+    def save_contact(self, account_id: str, site_id: str, contact_id: str | None, data: dict, ticket: str = "") -> str:
         name, phone, email = data["name"].strip(), clean_phone(data["phone"]), data["email"].strip()
         channels = [c for c in CHANNELS if c in data["channels"]]
         if not name:
@@ -657,6 +696,18 @@ class Service(SuperAdmin, SitePhones, TelegramBot, Payments, Business, Desk, Log
             raise Problem("Please enter a 10-digit mobile number, or one that starts with + and the country code.")
         if "email" in channels and not re.fullmatch(EMAIL, email):
             raise Problem("Please enter a valid email address.")
+        site = self._site(account_id, site_id)
+        if contact_id and contact_id not in {c["id"] for c in site["contacts"]}:
+            raise NotFound
+        account = self._account(account_id)
+        ask = {kind: to for kind, to in self._reached(phone, email, channels).items() if not self._agreed(account, kind, to)}
+        if ask:
+            if not self.codes.require("contact", f"{account_id}:{digest(json.dumps(ask, sort_keys=True))}", ticket, ask, proved=False):
+                raise Problem("We can't ask this person just now. Please try again later.", 503)
+            with self._locks[account_id]:
+                account = self._account(account_id)
+                account["agreed"] = [*account.get("agreed", []), *(digest(f"{k}:{to}") for k, to in ask.items())][-200:]
+                self.store.put(acct(account_id), account)
         with self._locks[account_id]:
             site = self._site(account_id, site_id)
             person = {"id": contact_id or secrets.token_hex(4), "name": name, "phone": phone, "email": email, "step": data["step"], "channels": channels}
@@ -673,6 +724,21 @@ class Service(SuperAdmin, SitePhones, TelegramBot, Payments, Business, Desk, Log
             self.store.put(acct(account_id), site)
         return person["id"]
 
+    def _reached(self, phone: str, email: str, channels: list[str]) -> dict[str, str]:
+        """The addresses that really get something. Telegram is not here: that person pressed Start themselves."""
+        live = [c for c in channels if self.channels[c].live]
+        return ({"their_email": email.lower()} if "email" in live else {}) | ({"their_phone": phone} if PAID & set(live) else {})
+
+    @staticmethod
+    def _agreed(account: dict, kind: str, to: str) -> bool:
+        own = account["email"] if kind == "their_email" and account.get("email_ok") else account.get("phone") if kind == "their_phone" and account.get("phone_ok") else None
+        return to == own or digest(f"{kind}:{to}") in account.get("agreed", [])
+
+    def _unsure(self, account: dict, c: dict) -> list[str]:
+        """Ways of a person that stay silent until they have agreed. Happens when a way was connected later."""
+        open_ = {k for k, to in self._reached(c["phone"], c["email"], c["channels"]).items() if not self._agreed(account, k, to)}
+        return [ch for ch in c["channels"] if self.channels[ch].live and ("their_email" if ch == "email" else "their_phone" if ch in PAID else "") in open_]
+
     def remove_contact(self, account_id: str, site_id: str, contact_id: str) -> None:
         with self._locks[account_id]:
             site = self._site(account_id, site_id)
@@ -681,6 +747,19 @@ class Service(SuperAdmin, SitePhones, TelegramBot, Payments, Business, Desk, Log
                 raise NotFound
             site["contacts"] = left
             self.store.put(acct(account_id), site)
+
+    # ---------------------------------------------------------------- the app for the site phone
+    def app_link(self, account_id: str) -> str:
+        """Only a signed-in owner gets it, for the site phone, where nobody should sign in. It ends after a day."""
+        if not self.cfg.site_app_url:
+            raise Problem("The site app can't be downloaded yet. Please try again later.")
+        ref = secrets.token_urlsafe(9)
+        self.store.put("get", {"id": ref, "account": account_id}, 86400)
+        return f"{self.cfg.public_url}/get/{ref}"
+
+    def app_address(self, ref: str) -> str:
+        found = self.store.get("get", ref) if re.fullmatch(r"[\w-]{12}", ref, re.ASCII) else None
+        return self.cfg.site_app_url if found else ""
 
     # ---------------------------------------------------------------- site phones
     def link_code(self, account_id: str, site_id: str, replaces: str = "") -> dict:
@@ -1165,6 +1244,8 @@ class Service(SuperAdmin, SitePhones, TelegramBot, Payments, Business, Desk, Log
     def _send(self, account_id: str, a: dict, site: dict, m: dict, person: dict, photo: bytes | None) -> None:
         channel = self.channels[m["channel"]]
         try:
+            if m["channel"] in self._unsure(self._account(account_id), person):
+                raise Unreachable("Not sent: this person has not confirmed yet. Press Confirm under People.")
             if m["channel"] in PAID and channel.live and self.billing(self._account(account_id))["state"] == "over":
                 raise Unreachable("Not sent: the plan is not paid")
             subject, text = self.message_text(account_id, a, site, person["id"])
@@ -1315,7 +1396,7 @@ class Service(SuperAdmin, SitePhones, TelegramBot, Payments, Business, Desk, Log
                 {
                     "id": s["id"].removeprefix("site-"), "name": s["name"], "timezone": s["timezone"],
                     "paused_until": s["paused_until"] if s["paused_until"] > now else 0,
-                    "tested": s.get("tested", 0), "no_zones": bool(s.get("no_zones")), "contacts": s["contacts"], "devices": devices, "cameras": sorted(cameras, key=lambda c: c["since"]),
+                    "tested": s.get("tested", 0), "no_zones": bool(s.get("no_zones")), "contacts": [{**c, "unsure": self._unsure(account, c)} for c in s["contacts"]], "devices": devices, "cameras": sorted(cameras, key=lambda c: c["since"]),
                 }
             )
         return {
@@ -1326,6 +1407,7 @@ class Service(SuperAdmin, SitePhones, TelegramBot, Payments, Business, Desk, Log
             "usage": {"alerts": self._usage(account_id)["alerts"], "cameras": self._active_cameras(self._sites(account_id))},
             "sites": sites,
             "alerts": self.alerts(account_id),
+            "site_app": bool(self.cfg.site_app_url), "guide_url": self.cfg.guide_url,
             "push_devices": len(self.store.list(acct(account_id), "push")),
         }
 

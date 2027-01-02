@@ -143,6 +143,18 @@ class TwilioVerify:
         return r.get("status") == "approved"
 
 
+class Agree(OwnCode):
+    """To a person who is going to be alerted: the one code that is meant to be told to somebody. Without their yes, a
+    stranger with an account could make us write to or call anybody."""
+
+    def send(self, to: str, code: str) -> str:
+        shown = " ".join(code) if self.kind == "call" else code
+        text = f"Somebody wants {self.product} to alert you about their security cameras. If you know them and agree, tell them this code: {shown}. Otherwise do nothing, and you hear no more from us."
+        mail = self.kind == "email"
+        self.channel.send(Outgoing(self.kind, "" if mail else to, to if mail else "", f"{self.product}: may we send you alerts?", text, purpose="code", facts={"code": code}))
+        return ""
+
+
 class TelegramCode(OwnCode):
     """Free. Telegram has checked the number, and the person has shown it to our bot by pressing "Share my number"."""
 
@@ -187,11 +199,16 @@ def build_senders(cfg: Settings, channels: dict[str, Channel], chat_of=lambda ph
         phone = OwnCode(channels[kind], kind, cfg.product_name)
     elif kind:
         log.warning("Mobile codes: %s is not set up completely, so mobile codes stay in test mode", kind)
-    return {"email": email, "phone": phone}
+    way = next((c for c in ("whatsapp", "sms", "call") if channels[c].live), "")
+    return {
+        "email": email, "phone": phone,
+        "their_email": Agree(channels["email"], "email", cfg.product_name) if email else None,
+        "their_phone": Agree(channels[way], way, cfg.product_name) if way else None,
+    }
 
 
 def mask(kind: str, to: str) -> str:
-    if kind == "email":
+    if "email" in kind:
         name, _, host = to.partition("@")
         return f"{name[:1]}•••@{host}"
     if kind == "app":
@@ -199,7 +216,7 @@ def mask(kind: str, to: str) -> str:
     return f"•••• {to[-4:]}"
 
 
-WHERE = {"email": "email", "phone": "mobile", "app": "authenticator app"}
+WHERE = {"email": "email", "phone": "mobile", "app": "authenticator app", "their_email": "email of that person", "their_phone": "mobile of that person"}
 
 
 class Codes:
@@ -225,13 +242,13 @@ class Codes:
         ticket, now = secrets.token_urlsafe(32), time.time()
         doc = {
             "id": digest(ticket), "purpose": purpose, "subject": subject, "to": ask, "recovery": recovery, "two_of": two_of, "real": real,
-            "proved": proved, "expires": now + CODE_SECONDS, "tries": 0, "sends": 1, "ok": [], "hash": {}, "ref": {}, "passed": False,
+            "app": two_of and "app" in to, "proved": proved, "expires": now + CODE_SECONDS, "tries": 0, "sends": 1, "ok": [], "hash": {}, "ref": {}, "passed": False,
         }
         self.store.put("code", doc, 2 * CODE_SECONDS)
         if two_of:  # in the background, so that the time it takes tells nothing either
             self.pool.submit(self._send, doc)
             failed = {}
-            shown = dict.fromkeys((k for k, on in self.live().items() if on), "")
+            shown = dict.fromkeys(self._asked(doc), "")
         else:
             failed = self._send(doc)
             shown = {k: mask(k, v) for k, v in ask.items()}
@@ -244,6 +261,10 @@ class Codes:
                 return False
             self.store.delete("code", doc["id"])
             return True
+
+    def _asked(self, doc: dict) -> list[str]:
+        """What a "two of these" dialog offers, the same for every account."""
+        return [k for k, on in self.live().items() if on] + (["app"] if doc.get("app") else [])
 
     def _hash(self, doc_id: str, kind: str, code: str) -> str:
         return hmac.new(self.secret, f"{doc_id}:{kind}:{code}".encode(), "sha256").hexdigest()
@@ -260,7 +281,7 @@ class Codes:
             times = [t for t in doc["times"] if t > now - 3600]
             if len(times) >= PER_HOUR[proved]:
                 return "Too many codes in one hour. Please try again later."
-            if kind == "phone":
+            if "phone" in kind:
                 day = f"codes-{datetime.fromtimestamp(now, timezone.utc):%Y-%m-%d}"
                 count = self.store.get("code", day) or {"id": day, "n": 0}
                 if count["n"] >= self.cfg.phone_codes_per_day:
@@ -281,12 +302,12 @@ class Codes:
             if not why:
                 try:
                     ref = sender.send(to, code)
-                    if kind == "phone":
+                    if "phone" in kind:
                         self.on_sent()
                 except Problem as exc:
                     why = str(exc)
                 except Exception as exc:
-                    log.warning("A code by %s was not sent: %s", kind, type(exc).__name__ if kind == "email" else exc)
+                    log.warning("A code by %s was not sent: %s", kind, type(exc).__name__ if "email" in kind else exc)
                     why = "It could not be sent. Wait a minute, then send it again."
             if why:
                 failed[kind] = why
@@ -343,7 +364,7 @@ class Codes:
             ok.add(kind) if good else wrong.append(f"the code from your {WHERE[kind]}")
         # A kind that this account doesn't have is simply never right.
         if doc["two_of"]:
-            wrong += [f"the code from your {WHERE[k]}" for k, on in self.live().items() if on and k not in doc["to"] and given.get(k, "").strip()]
+            wrong += [f"the code from your {WHERE[k]}" for k in self._asked(doc) if k not in doc["to"] and given.get(k, "").strip()]
         rescue = False
         if given.get("recovery", "").strip():
             rescue = bool(doc["recovery"]) and hmac.compare_digest(doc["recovery"], recovery_hash(given["recovery"]))

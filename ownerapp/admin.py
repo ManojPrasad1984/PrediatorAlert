@@ -13,6 +13,7 @@ import os
 import re
 import smtplib
 import time
+import urllib.request
 
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
@@ -33,7 +34,10 @@ OFF = {"": "Off (test mode)"}
 GROUPS = [
     {"id": "business", "title": "Your business", "note": "", "tests": [], "fields": [
         f("product_name", "Product name"),
-        f("site_app_url", "Download link of the site app", "Empty: no download button is shown."),
+        f("site_app_url", "Download link of the site app", "For example from Google Drive, shared with \"Anyone with the link\". Only signed-in customers are given it. Empty: they can't get the app."),
+        f("guide_url", "Link of your customer guide", "Shown on the help page of your customers. May stay empty."),
+        f("open_signup", "New customers", "Opening an account needs a code sent by email, so it starts once email is connected.", "choice", {"yes": "Anyone can open an account", "": "Only with my personal invitation"}),
+        f("signups_per_day", "New accounts a day, at most", "Keeps strangers from using up your emails.", "number", low=1, high=10000),
         f("business_name", "Registered name", "Shown on the plan page once it is filled in."),
         f("gstin", "GST number", "Leave it empty until you are registered."),
         f("gst_percent", "GST added to prices, in percent", "0 until you are registered.", "number", low=0, high=40),
@@ -177,8 +181,10 @@ class Business:
             raise Problem(f"{label}: type an amount such as 0.30.")
         if kind == "choice" and value not in x["options"]:
             raise Problem(f"{label}: choose one from the list.")
-        if name == "site_app_url" and value and not re.fullmatch(r"https://[^\s\"'<>]+", value):
+        if name in ("site_app_url", "guide_url") and value and not re.fullmatch(r"https://[^\s\"'<>]+", value):
             raise Problem(f"{label}: it must start with https://")
+        if name == "site_app_url" and (drive := re.match(r"https://drive\.google\.com/(?:file/d/|open\?id=|uc\?(?:.*&)?id=)([\w-]{10,})", value)):
+            value = f"https://drive.google.com/uc?export=download&id={drive[1]}"  # the page that downloads, not the one that shows it
         if name == "product_name" and not value:
             raise Problem("The product needs a name.")
         if kind == "long":
@@ -235,6 +241,8 @@ class Business:
             try:
                 if clean.get("telegram_token"):
                     self.connect_bot()
+                if clean.get("site_app_url"):
+                    self._try_link(clean["site_app_url"])
                 if any(n.startswith("smtp_") for n in clean) and self.channels["email"].live:
                     self._try_mail()  # a wrong mail server would shut everybody out, because codes come by email
                 if self.cfg.trial_plan not in self.cfg.plan_by_id or clean.get("trial_plan", self.cfg.trial_plan) != self.cfg.trial_plan:
@@ -249,6 +257,22 @@ class Business:
             self.store.put("system", doc)
         self.deed(account_id, "settings: " + ", ".join(FIELDS[n]["label"] for n in clean)[:300])
         return self.business_view(account_id)
+
+    def _try_link(self, url: str) -> None:
+        """A customer must be able to open it without signing in anywhere."""
+        try:
+            with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0", "Range": "bytes=0-99"}), timeout=20) as r:
+                if "accounts.google.com" in r.url:
+                    raise Problem('Google asks for a sign-in at this link. In Google Drive choose Share, General access, "Anyone with the link". Nothing was saved.')
+        except OSError:
+            raise Problem("Nothing could be opened at the download link, so nothing was saved. Check it, and that it is shared with anyone who has the link.") from None
+
+    def ready(self) -> dict:
+        """What the admin does once, so that customers then need nobody."""
+        return {
+            "open": bool(self.cfg.open_signup), "email": self.codes.live()["email"], "site_app": bool(self.cfg.site_app_url),
+            "telegram": self.channels["telegram"].live, "phone_codes": self.codes.live()["phone"],
+        }
 
     def _try_mail(self) -> None:
         try:

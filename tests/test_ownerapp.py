@@ -110,6 +110,12 @@ def contact(owner, name="Ravi", step=1, channels=("call", "sms"), phone="98765 4
     return r.json()["id"]
 
 
+def agree(svc, email, phone="+919876543210"):
+    """This person has said yes already."""
+    key = f"a:{svc._account_by_email(email)[0]}"
+    svc.store.put(key, {**svc.store.get(key, "account"), "agreed": [codes.digest(f"their_phone:{phone}")]})
+
+
 def state(owner):
     return owner.get("/api/state").json()
 
@@ -912,6 +918,7 @@ def test_failing_provider_is_retried_then_next_person(owner, svc):
             raise RuntimeError("no credit")
 
     svc.channels["call"] = Broken()
+    agree(svc, "a@b.in")
     contact(owner, channels=("call",))
     contact(owner, "Meena", 2, ("sms",))
     alert = detect(link(owner))["id"]
@@ -1417,6 +1424,7 @@ def test_payment_once_and_what_stops_without_it(us, customer, svc, net):
     put(us, sms_provider="twilio", twilio_account_sid="AC1", twilio_auth_token="tt", twilio_from_number="+1555")
     account = svc._account(customer.id)
     svc.store.put(f"a:{customer.id}", {**account, "paid_until": time.time() - 8 * 86400})
+    agree(svc, "c@b.in")
     contact(customer, channels=("sms",))
     phone = link(customer)
     beat(phone, "c1")
@@ -1578,3 +1586,120 @@ def test_zones_for_theft(owner, svc, woken):
     minute = (int(time.time()) // 60 + 330) % 1440  # the site is in India
     owner.patch(at, json={"zones": [{**zone, "start": (minute + 60) % 1440, "end": (minute + 120) % 1440}]})
     assert not detect(phone, camera="own-0", species="person", zone="z1", watch="stay", text=said, uid="outside-hours")["new"]
+
+
+# ---------------------------------------------------------------- customers who need nobody's help
+def their_codes(svc, mail):
+    svc.codes.senders |= {"their_email": codes.Agree(mail, "email", "WatchDog")}
+
+
+def test_anyone_opens_an_account_with_a_code_to_the_email(svc):
+    svc.cfg.signup_code = "setup"
+    c = door(svc)
+    me = {"email": "a@b.in", "password": "long enough", "name": "Asha", "phone": "98765 43210"}
+    assert c.get("/api/config").json()["invite"] and c.post("/api/signup", json=me).status_code == 422  # no email sender, no check
+    mail, _ = go_live(svc)
+    svc.codes.senders["phone"] = None
+    assert not c.get("/api/config").json()["invite"]
+    r = c.post("/api/signup", json=me)
+    got, ticket = prove(c, r, email="000000")
+    assert got.status_code == 422 and c.post("/api/signup", json=me, headers=ticket).status_code == 403
+    r = c.post("/api/signup", json=me)
+    _, ticket = prove(c, r, email=mail.code())
+    assert c.post("/api/signup", json=me, headers=ticket).status_code == 200
+    assert state(c)["account"]["email_ok"] and not state(c)["account"]["phone_ok"]
+    # Somebody tries the same address: it looks like a new one, and only the mailbox hears about it
+    sent, other = len(mail.sent), door(svc)
+    r2 = other.post("/api/signup", json=me)
+    assert r2.status_code == 403 and {**r2.json(), "ticket": ""} == {**r.json(), "ticket": ""}
+    assert len(mail.sent) == sent + 1 and "already have an account" in mail.sent[-1].subject
+    got, _ = prove(other, r2, email="123456")
+    assert got.status_code == 422
+    # The admin can close it, and there is a limit for a day
+    svc.cfg.open_signup = ""
+    assert other.post("/api/signup", json={**me, "email": "n@b.in"}).status_code == 422
+    svc.cfg.open_signup, svc.cfg.signups_per_day = "yes", 1
+    assert other.post("/api/signup", json={**me, "email": "n@b.in"}).status_code == 429
+
+
+def test_nobody_is_written_to_or_called_without_their_yes(owner, svc):
+    mail, _ = go_live(svc)
+    their_codes(svc, mail)
+    guard = {"name": "Guard", "email": "guard@x.in", "step": 1, "channels": ["email"]}
+    url = f"/api/sites/{owner.site}/contacts"
+    r = owner.post(url, json=guard)
+    assert r.json()["to"] == {"their_email": "g•••@x.in"} and not state(owner)["sites"][0]["contacts"]
+    code = mail.sent[-1].text.split("code: ")[1][:6]
+    assert mail.sent[-1].email == "guard@x.in" and "Somebody wants" in mail.sent[-1].text
+    _, ticket = prove(owner, r, their_email=code)
+    assert owner.post(url, json={**guard, "email": "other@x.in"}, headers=ticket).status_code == 403  # a yes is for one address
+    made = owner.post(url, json=guard, headers=ticket)
+    assert made.status_code == 200
+    assert owner.put(f"{url}/{made.json()['id']}", json={**guard, "name": "Night guard"}).status_code == 200  # asked once
+    # A way that was connected after the person was added: silent until they agree, and the owner sees it
+    svc.channels["email"] = DryChannel()
+    late = owner.post(url, json={**guard, "email": "late@x.in"}).json()["id"]
+    svc.channels["email"] = mail
+    assert {c["id"]: c["unsure"] for c in state(owner)["sites"][0]["contacts"]}[late] == ["email"]
+    before = len(mail.sent)
+    owner.post(f"/api/sites/{owner.site}/test-alert")
+    svc.tick()
+    assert [m.email for m in mail.sent[before:]] == ["guard@x.in"]
+    assert any("not confirmed" in m["error"] for m in state(owner)["alerts"][0]["messages"])
+
+
+def test_own_proved_address_is_not_asked_again(svc, live):
+    c = join(svc, live)
+    their_codes(svc, live[0])
+    assert c.post(f"/api/sites/{c.site}/contacts", json={"name": "Asha", "email": "a@b.in", "channels": ["email"], "step": 1}).status_code == 200
+
+
+def test_site_app_is_given_to_signed_in_owners_only(owner, svc, us, monkeypatch):
+    import io
+    import urllib.request
+
+    assert owner.post("/api/site-app").status_code == 422 and not state(owner)["site_app"]
+    seen = []
+
+    def answer(url):
+        def fake(req, timeout):
+            seen.append(req.full_url)
+            r = io.BytesIO(b"PK")
+            r.url = url
+            return r
+        return fake
+
+    monkeypatch.setattr(urllib.request, "urlopen", answer("https://accounts.google.com/signin"))
+    shared = "https://drive.google.com/file/d/1AbCdEfGhIjKlMn/view?usp=sharing"
+    r = put(us, site_app_url=shared)
+    assert r.status_code == 422 and "Anyone with the link" in r.text and not svc.cfg.site_app_url
+    monkeypatch.setattr(urllib.request, "urlopen", answer("https://drive.google.com/uc"))
+    assert put(us, site_app_url=shared).status_code == 200
+    file = "https://drive.google.com/uc?export=download&id=1AbCdEfGhIjKlMn"
+    assert svc.cfg.site_app_url == file == seen[-1]
+    nobody = door(svc)
+    assert "drive.google" not in nobody.get("/api/config").text + owner.get("/api/state").text and nobody.post("/api/site-app").status_code == 401
+    link = owner.post("/api/site-app").json()["url"].removeprefix("http://test")
+    assert "Download the site app" in nobody.get(link).text
+    assert nobody.get(link + "/app", follow_redirects=False).headers["location"] == file
+    assert nobody.get("/get/AAAAAAAAAAAA").status_code == 404
+    assert nobody.get("/get/AAAAAAAAAAAA/app", follow_redirects=False).headers["location"] == "/get/AAAAAAAAAAAA"
+
+
+def test_back_in_with_email_and_authenticator_and_a_new_recovery_code(svc, live):
+    c = join(svc, live)
+    mail, _ = live
+    new = c.post("/api/recovery").json()["recovery"]
+    assert new != c.recovery
+    secret = c.post("/api/two-step/start").json()["secret"]
+    c.post("/api/two-step/on", json={"code": otp(secret)})
+    svc.codes.senders["phone"] = None
+    d = door(svc)
+    want = {"email": "a@b.in", "password": "another long one"}
+    r = d.post("/api/reset", json=want)
+    assert r.json()["to"] == {"email": "", "app": ""}
+    assert {**d.post("/api/reset", json={**want, "email": "nobody@b.in"}).json(), "ticket": ""} == {**r.json(), "ticket": ""}
+    got, _ = prove(d, r, email=mail.code(), recovery=c.recovery)
+    assert got.status_code == 422  # the old recovery code
+    got, ticket = prove(d, r, email=mail.code(), app=otp(secret, 1))
+    assert got.status_code == 200 and d.post("/api/reset", json=want, headers=ticket).status_code == 200

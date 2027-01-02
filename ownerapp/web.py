@@ -986,7 +986,7 @@ def create_app(cfg: Settings | None = None, service: Service | None = None, work
         digits = re.sub(r"\D", "", code)[:8]
         shown = f'<p class="code">{digits[:4]} {digits[4:]}</p>' if len(digits) == 8 else ""
         name = html.escape(cfg.product_name)
-        return simple_page("Link a site phone", f"<h1>Open the {name} site app</h1><p>On the phone that stays at the site, open the app, tap Link this phone, then scan the code again or type it:</p>{shown}")
+        return simple_page("Link a site phone", f"<h1>Open the {name} site app</h1><p>On the phone that stays at the site, open the app, tap Scan the QR code, then scan it again or type it:</p>{shown}")
 
     # ---------------------------------------------------------------- the link in a message
     # Opening it changes nothing: WhatsApp and email scanners open links by themselves.

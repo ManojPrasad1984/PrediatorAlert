@@ -570,7 +570,7 @@ ask('Extra sign-in lock', h`<ol class="how"><li>On your own mobile, install an a
       const now = S.sites.find(x => x.id === s.id)?.devices.find(d => !before.has(d.id))
       if (now) { clearInterval(timer); sheet('Phone linked', h`<p class="note good"><b>${now.name}</b> now belongs to ${s.name}.</p><p>${now.replaces ? now.api === 2 ? 'Next, type the recorder’s password here. As soon as the new phone sees a camera it takes over, and you get a message.' : 'Next, add the recorder on the new phone. As soon as it sees a camera it takes over, and you get a message. Then you can switch the old phone off.' : now.api === 2 ? 'Next, choose your recorder and cameras here. Nothing more to do on that phone.' : 'Next, add the recorder or cameras on that phone. They appear here by themselves.'}</p><button class="btn wide" data-do="close">Done</button>`, now.api === 2 && (() => { phoneId = now.id; location.hash = 'phone' })) }
     }, 4000)
-    sheet('Link the site phone', h`<ol class="how"><li>On the phone that stays at the site, open ${app}.</li><li>Tap <b>Link this phone</b>.</li><li>Scan this picture or type the code.</li></ol>
+    sheet('Link the site phone', h`<ol class="how"><li>On the phone that stays at the site, open ${app}.</li><li>Tap <b>Scan the QR code</b>.</li><li>Scan this picture, or type the code.</li></ol>
       ${scan('site', `the ${C.product} site app`, 'On the phone that stays at the site. Not with an authenticator app.', r.qr, 'QR code with the link code', h`<p class="code">${r.code.slice(0, 4)}<br>${r.code.slice(4)}</p><p class="small">Works once, for ${r.seconds / 60} minutes</p>`)}
       <p class="note">Waiting for the phone. This changes by itself.</p>`, () => clearInterval(timer))
   },

@@ -155,7 +155,7 @@ class MainActivity : Activity() {
         val camera = ImageView(this).apply { adjustViewBounds = true; contentDescription = "Picture of the camera, to scan the code"; shown(false) }
         var scanner: QrScanner? = null
         val code = ui.field("", "1234 5678", InputType.TYPE_CLASS_PHONE)
-        val server = ui.field(settings.serverUrl.ifEmpty { BuildConfig.SERVER }, "https://", InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI)
+        val server = ui.field(BuildConfig.SERVER.ifEmpty { settings.serverUrl }, "https://", InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI)
         val result = ui.badge("", false).apply { shown(false) }
         var working = false
         fun say(text: String, good: Boolean = false) {

@@ -1703,3 +1703,20 @@ def test_back_in_with_email_and_authenticator_and_a_new_recovery_code(svc, live)
     assert got.status_code == 422  # the old recovery code
     got, ticket = prove(d, r, email=mail.code(), app=otp(secret, 1))
     assert got.status_code == 200 and d.post("/api/reset", json=want, headers=ticket).status_code == 200
+
+
+def test_gmail_needs_only_the_address_and_the_app_password(us, svc, monkeypatch):
+    from ownerapp.channels import EmailChannel
+
+    monkeypatch.setattr(EmailChannel, "check", lambda self: None)
+    me = {"smtp_user": "shop@gmail.com", "smtp_password": "abcd efgh ijkl mnop"}
+    assert "16 letters" in put(us, **{**me, "smtp_password": "Normal-Pass1"}).text
+    assert "app password too" in put(us, smtp_user="shop@gmail.com").text
+    assert put(us, smtp_host="a@other.in", smtp_user="a@other.in", smtp_password="x").status_code == 422
+    assert put(us, **me).status_code == 200
+    c = svc.cfg
+    assert (c.smtp_host, c.smtp_port, c.smtp_from, c.smtp_password) == ("smtp.gmail.com", 587, "shop@gmail.com", "abcdefghijklmnop")
+    # The browser put the address into the box of the server
+    assert put(us, smtp_host="shop@gmail.com", smtp_from="shop@gmail.com").status_code == 200 and c.smtp_host == "smtp.gmail.com"
+    assert put(us, smtp_user="a@other.in", smtp_host="mail.other.in", smtp_password="any thing").status_code == 200 and c.smtp_password == "any thing"
+    assert put(us, smtp_user="", smtp_host="", smtp_from="", smtp_password="").status_code == 200 and not svc.channels["email"].live

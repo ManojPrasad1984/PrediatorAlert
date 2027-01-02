@@ -208,7 +208,7 @@ Object.assign(ACTIONS, {
     const r = data.settings, g = r.groups.find(x => x.id === d.id), address = r.addresses[g.id]
     const plans = g.fields.some(f => f.kind === 'plans')
     ask(g.title, h`${g.note ? h`<p class="note small">${g.note}</p>` : ''}${address ? h`<p class="small">Address for it: <b style="user-select:all;overflow-wrap:anywhere">${address}</b></p>` : ''}
-      ${plans ? h`<div id="plan-list" style="display:grid;gap:22px">${r.values.plans_json.map(planFields)}</div><button type="button" class="btn quiet" data-do="biz-add-plan">Add a plan</button>` : ''}${g.fields.filter(f => f.kind !== 'plans').map(f => input(f, r))}`, 'Save', v => {
+      ${plans ? h`<div id="plan-list" style="display:grid;gap:22px">${r.values.plans_json.map(planFields)}</div><button type="button" class="btn quiet" data-do="biz-add-plan">Add a plan</button>` : ''}${g.fields.filter(f => f.kind !== 'plans' && !f.more).map(f => input(f, r))}${g.fields.some(f => f.more) ? h`<div class="faq"><details><summary>${g.fields.find(f => f.more).more}</summary>${g.fields.filter(f => f.more).map(f => input(f, r))}</details></div>` : ''}`, 'Save', v => {
       const out = {}, gone = v.all('remove')
       for (const f of g.fields) {
         if (f.kind === 'plans') {

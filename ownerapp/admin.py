@@ -51,12 +51,12 @@ GROUPS = [
     {"id": "telegram", "title": "Telegram", "note": "Free. In Telegram, open @BotFather, send /newbot, choose a name, and paste the token here.", "tests": ["telegram"], "fields": [
         f("telegram_token", "Bot token", kind="secret"),
     ]},
-    {"id": "email", "title": "Email", "note": "Free with a Gmail address and its app password.", "tests": ["email"], "fields": [
-        f("smtp_host", "Mail server", "For Gmail: smtp.gmail.com"),
-        f("smtp_port", "Port", "For Gmail: 587", "number", low=1, high=65535),
-        f("smtp_user", "User name", "For Gmail: the address."),
-        f("smtp_password", "Password", "For Gmail: the 16-letter app password.", "secret"),
-        f("smtp_from", "Sender address"),
+    {"id": "email", "title": "Email", "note": "Free with Gmail. You need an app password: open myaccount.google.com/apppasswords, type WatchDog as the name, and copy the 16 letters. Google offers it only when 2-Step Verification is on.", "tests": ["email"], "fields": [
+        f("smtp_user", "Your Gmail address", "Customers see it as the sender."),
+        f("smtp_password", "App password", "The 16 letters from Google, not your normal password.", "secret"),
+        f("smtp_host", "Mail server", "Empty for Gmail. Others look like smtp.example.com.") | {"more": "Not Gmail?"},
+        f("smtp_port", "Port", "Nearly always 587.", "number", low=1, high=65535) | {"more": "Not Gmail?"},
+        f("smtp_from", "Sender address", "Empty: the address above.") | {"more": "Not Gmail?"},
     ]},
     {"id": "codes", "title": "Codes to the mobile", "note": "Email codes start by themselves when email is connected.", "tests": ["phone code"], "fields": [
         f("phone_codes", "Sent through", "With Telegram every owner needs the Telegram app.", "choice", {
@@ -224,6 +224,8 @@ class Business:
         if not values or set(values) - set(FIELDS):
             raise Problem("Nothing to save.")
         clean = {n: self._clean(n, v) for n, v in values.items()}
+        if any(n.startswith("smtp_") for n in clean):
+            clean = self._mail_fields(clean)
         with self._locks["config"]:
             old = self.store.get("system", "config") or {"id": "config", "values": {}, "keys": {}}
             doc = {**old, "values": dict(old["values"]), "keys": dict(old["keys"])}
@@ -274,12 +276,34 @@ class Business:
             "telegram": self.channels["telegram"].live, "phone_codes": self.codes.live()["phone"],
         }
 
+    def _mail_fields(self, clean: dict) -> dict:
+        """Fills in what follows from a Gmail address. Browsers like to put that address into the server's box too."""
+        now = {n: clean.get(n, getattr(self.cfg, n)) for n in ("smtp_user", "smtp_host", "smtp_from", "smtp_password")}
+        user, host = now["smtp_user"], now["smtp_host"]
+        gmail = re.fullmatch(r"[^@\s]+@(gmail|googlemail)\.com", user, re.IGNORECASE)
+        if "@" in host or not host:
+            if gmail:
+                clean |= {"smtp_host": "smtp.gmail.com", "smtp_port": 587}
+            elif host:
+                raise Problem("The box Mail server holds an email address. It needs a server name, such as smtp.gmail.com. Nothing was saved.")
+            elif user:
+                raise Problem("Open Not Gmail? and fill in the mail server of this address." if "@" in user else "Type your whole Gmail address, such as name@gmail.com.")
+        if user and "@" in user and not now["smtp_from"]:
+            clean["smtp_from"] = user
+        if user and not now["smtp_password"]:
+            raise Problem("Type the app password too. Nothing was saved.")
+        if clean.get("smtp_password") and (gmail or host == "smtp.gmail.com"):
+            clean["smtp_password"] = re.sub(r"\s", "", clean["smtp_password"])  # Google shows it in four groups
+            if not re.fullmatch(r"[a-zA-Z]{16}", clean["smtp_password"]):
+                raise Problem("An app password has exactly 16 letters. This looks like another password. Nothing was saved.")
+        return clean
+
     def _try_mail(self) -> None:
         try:
             self.channels["email"].check()
         except Exception as exc:
             log.warning("Mail server check failed: %s", exc)
-            why = "It refused the user name or the password." if isinstance(exc, smtplib.SMTPAuthenticationError) else "Check the name and the port."
+            why = "It refused the address or the app password. Make a new app password and copy it again." if isinstance(exc, smtplib.SMTPAuthenticationError) else f"{self.cfg.smtp_host} did not answer on port {self.cfg.smtp_port}."
             raise Problem(f"The mail server did not let us in, so nothing was saved. {why}") from None
 
     def try_out(self, account_id: str, what: str) -> str:

@@ -12,6 +12,7 @@ import logging
 import os
 import re
 import smtplib
+import socket
 import time
 import urllib.request
 
@@ -278,6 +279,10 @@ class Business:
 
     def _mail_fields(self, clean: dict) -> dict:
         """Fills in what follows from a Gmail address. Browsers like to put that address into the server's box too."""
+        hidden = r"[\s\u200b-\u200f\u2060\ufeff]"  # also the kinds of space that come along when copying
+        for n in ("smtp_user", "smtp_host", "smtp_from"):
+            if n in clean:
+                clean[n] = re.sub(hidden, "", clean[n])
         now = {n: clean.get(n, getattr(self.cfg, n)) for n in ("smtp_user", "smtp_host", "smtp_from", "smtp_password")}
         user, host = now["smtp_user"], now["smtp_host"]
         gmail = re.fullmatch(r"[^@\s]+@(gmail|googlemail)\.com", user, re.IGNORECASE)
@@ -292,8 +297,8 @@ class Business:
             clean["smtp_from"] = user
         if user and not now["smtp_password"]:
             raise Problem("Type the app password too. Nothing was saved.")
-        if clean.get("smtp_password") and (gmail or host == "smtp.gmail.com"):
-            clean["smtp_password"] = re.sub(r"\s", "", clean["smtp_password"])  # Google shows it in four groups
+        if now["smtp_password"] and clean.get("smtp_host", host) == "smtp.gmail.com":  # also one that was saved before
+            clean["smtp_password"] = re.sub(hidden, "", now["smtp_password"])  # Google shows it in four groups
             if not re.fullmatch(r"[a-zA-Z]{16}", clean["smtp_password"]):
                 raise Problem("An app password has exactly 16 letters. This looks like another password. Nothing was saved.")
         return clean
@@ -302,9 +307,19 @@ class Business:
         try:
             self.channels["email"].check()
         except Exception as exc:
-            log.warning("Mail server check failed: %s", exc)
-            why = "It refused the address or the app password. Make a new app password and copy it again." if isinstance(exc, smtplib.SMTPAuthenticationError) else f"{self.cfg.smtp_host} did not answer on port {self.cfg.smtp_port}."
-            raise Problem(f"The mail server did not let us in, so nothing was saved. {why}") from None
+            log.warning("Mail server check failed: %s", type(exc).__name__)
+            at = f"{self.cfg.smtp_host}, port {self.cfg.smtp_port}"
+            if isinstance(exc, smtplib.SMTPAuthenticationError):
+                why = f"{at} answered, but refused the address or the app password. Make a new app password for this same address and copy it again."
+            elif isinstance(exc, UnicodeError):
+                why = "The address or the password holds a sign that does not belong there. Type them by hand."
+            elif isinstance(exc, socket.gaierror):
+                why = f"There is no mail server with the name {self.cfg.smtp_host}."
+            elif isinstance(exc, smtplib.SMTPException):
+                why = f"{at} answered, but the sign-in did not work ({type(exc).__name__})."
+            else:
+                why = f"{at} could not be reached ({type(exc).__name__}). The address and password were not tried."
+            raise Problem(f"Email is not connected, and nothing was saved. {why}") from None
 
     def try_out(self, account_id: str, what: str) -> str:
         """Sends one real message to the operator, and nobody else. Returns what to look for."""

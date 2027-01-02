@@ -1720,3 +1720,25 @@ def test_gmail_needs_only_the_address_and_the_app_password(us, svc, monkeypatch)
     assert put(us, smtp_host="shop@gmail.com", smtp_from="shop@gmail.com").status_code == 200 and c.smtp_host == "smtp.gmail.com"
     assert put(us, smtp_user="a@other.in", smtp_host="mail.other.in", smtp_password="any thing").status_code == 200 and c.smtp_password == "any thing"
     assert put(us, smtp_user="", smtp_host="", smtp_from="", smtp_password="").status_code == 200 and not svc.channels["email"].live
+
+
+def test_mail_errors_name_the_part_that_failed(us, svc, monkeypatch):
+    import smtplib
+    import socket
+
+    from ownerapp.channels import EmailChannel
+
+    me = {"smtp_user": "\u200bshop@gmail.com\xa0", "smtp_password": "abcd\xa0efgh\u202fijkl mnop"}
+    for error, text in ((smtplib.SMTPAuthenticationError(535, b"no"), "refused the address or the app password"), (socket.gaierror(), "no mail server with the name"),
+                        (TimeoutError(), "could not be reached (TimeoutError)"), (smtplib.SMTPServerDisconnected(), "answered, but the sign-in"), (UnicodeEncodeError("ascii", "x", 0, 1, ""), "by hand")):
+        def fail(self, error=error):
+            raise error
+        monkeypatch.setattr(EmailChannel, "check", fail)
+        assert text in put(us, **me).text and not svc.channels["email"].live
+    # One that was saved with such spaces by an earlier version, with the box left empty
+    doc = {"id": "config", "values": {}, "keys": {"smtp_password": {"box": svc._lock_up("smtp_password", me["smtp_password"]), "at": 1}}}
+    svc.store.put("system", doc)
+    svc.use_config(doc)
+    monkeypatch.setattr(EmailChannel, "check", lambda self: None)
+    assert put(us, smtp_user="shop@gmail.com", smtp_host="smtp.gmail.com").status_code == 200
+    assert svc.cfg.smtp_password == "abcdefghijklmnop" and svc.cfg.smtp_user == "shop@gmail.com"
